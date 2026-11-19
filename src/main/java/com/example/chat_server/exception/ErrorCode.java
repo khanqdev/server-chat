@@ -17,6 +17,10 @@ public final class ErrorCode {
     public static final String NOT_FOUND = "NOT_FOUND";
     public static final String EMAIL_TAKEN = "EMAIL_TAKEN";
     public static final String RATE_LIMITED = "RATE_LIMITED";
+    public static final String ALREADY_FRIENDS = "ALREADY_FRIENDS";
+    public static final String REQUEST_EXISTS = "REQUEST_EXISTS";
+    public static final String FRIEND_REQUEST_LIMIT = "FRIEND_REQUEST_LIMIT";
+    public static final String UPLOAD_NOT_FOUND = "UPLOAD_NOT_FOUND";
     public static final String INTERNAL_ERROR = "INTERNAL_ERROR";
 
     private ErrorCode() {}
