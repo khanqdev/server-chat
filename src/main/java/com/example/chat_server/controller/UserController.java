@@ -1,6 +1,7 @@
 package com.example.chat_server.controller;
 
 import com.example.chat_server.dto.MeResponse;
+import com.example.chat_server.dto.UserRelationResponse;
 import com.example.chat_server.service.UserService;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
@@ -20,6 +21,16 @@ public class UserController {
     @GetMapping("/me")
     public MeResponse me(Authentication auth) {
         return MeResponse.from(userService.requireCurrent(auth.getName()));
+    }
+
+    @GetMapping("/search")
+    public UserRelationResponse search(Authentication auth, @RequestParam(required = false) String email) {
+        return userService.searchByEmail(auth.getName(), email);
+    }
+
+    @GetMapping("/{userId}")
+    public UserRelationResponse profile(Authentication auth, @PathVariable String userId) {
+        return userService.publicProfile(auth.getName(), userId);
     }
 
     // Đọc body dạng Map để phân biệt "không gửi" với null

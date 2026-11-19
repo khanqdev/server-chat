@@ -1,9 +1,15 @@
 package com.example.chat_server.service;
 
 import com.example.chat_server.dto.MeResponse;
+import com.example.chat_server.dto.UserRelationResponse;
+import com.example.chat_server.dto.UserSummary;
 import com.example.chat_server.exception.ApiException;
 import com.example.chat_server.exception.ErrorCode;
 import com.example.chat_server.model.User;
+import com.example.chat_server.model.FriendRequestStatus;
+import com.example.chat_server.repository.FriendRequestRepository;
+import com.example.chat_server.repository.FriendshipRepository;
+import org.bson.types.ObjectId;
 import com.example.chat_server.repository.UserRepository;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.query.Criteria;
@@ -13,6 +19,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -23,8 +30,13 @@ public class UserService {
 
     private final UserRepository userRepository;
     private final MongoTemplate mongoTemplate;
+    private final FriendshipRepository friendshipRepository;
+    private final FriendRequestRepository friendRequestRepository;
 
-    public UserService(UserRepository userRepository, MongoTemplate mongoTemplate) {
+    public UserService(UserRepository userRepository, MongoTemplate mongoTemplate,
+                       FriendshipRepository friendshipRepository, FriendRequestRepository friendRequestRepository) {
+        this.friendshipRepository = friendshipRepository;
+        this.friendRequestRepository = friendRequestRepository;
         this.userRepository = userRepository;
         this.mongoTemplate = mongoTemplate;
     }
@@ -77,6 +89,37 @@ public class UserService {
             mongoTemplate.updateFirst(Query.query(Criteria.where("id").is(me.getId())), update, User.class);
         }
         return MeResponse.from(userRepository.findById(me.getId()).orElse(me));
+    }
+
+    // Tìm chính xác theo email (không liệt kê, không tìm một phần)
+    public UserRelationResponse searchByEmail(String callerUsername, String email) {
+        if (email == null || email.isBlank() || email.length() > 254) {
+            throw invalid("email", "email is required (max 254 characters)");
+        }
+        User me = requireCurrent(callerUsername);
+        User found = userRepository.findByEmail(email.trim().toLowerCase(Locale.ROOT))
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, ErrorCode.NOT_FOUND, "User not found"));
+        return new UserRelationResponse(UserSummary.of(found), null, relationOf(me.getId(), found.getId()));
+    }
+
+    public UserRelationResponse publicProfile(String callerUsername, String userId) {
+        User me = requireCurrent(callerUsername);
+        User found = (ObjectId.isValid(userId) ? userRepository.findById(userId) : java.util.Optional.<User>empty())
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, ErrorCode.NOT_FOUND, "User not found"));
+        return new UserRelationResponse(UserSummary.of(found), found.getBio(), relationOf(me.getId(), found.getId()));
+    }
+
+    String relationOf(String meId, String otherId) {
+        if (meId.equals(otherId)) {
+            return "self";
+        }
+        String pairKey = PairKey.of(meId, otherId);
+        if (friendshipRepository.existsByPairKey(pairKey)) {
+            return "friend";
+        }
+        return friendRequestRepository.findByPairKeyAndStatus(pairKey, FriendRequestStatus.PENDING)
+                .map(r -> r.getFromUserId().equals(meId) ? "outgoing_request" : "incoming_request")
+                .orElse("none");
     }
 
     static ApiException invalid(String field, String message) {
