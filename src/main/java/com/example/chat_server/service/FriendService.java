@@ -24,11 +24,13 @@ import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
+import java.text.Collator;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -194,6 +196,39 @@ public class FriendService {
         FriendRequest last = page.isEmpty() ? null : page.get(page.size() - 1);
         String next = more ? new PageCursor(String.valueOf(last.getCreatedAt().toEpochMilli()), last.getId()).encode() : null;
         return new PageResponse<>(items, next);
+    }
+
+    // shortcut: tải và sắp xếp toàn bộ danh sách bạn trong bộ nhớ, nâng cấp khi một người có hàng nghìn bạn
+    public PageResponse<UserSummary> listFriends(String username, String cursor, Integer limit) {
+        int size = checkLimit(limit);
+        User me = userService.requireCurrent(username);
+        List<String> friendIds = mongo.find(Query.query(Criteria.where("userIds").is(me.getId())), Friendship.class)
+                .stream().flatMap(f -> f.getUserIds().stream()).filter(id -> !id.equals(me.getId())).toList();
+
+        Collator collator = Collator.getInstance(Locale.forLanguageTag("vi"));
+        Comparator<UserSummary> order = Comparator.comparing(UserSummary::displayName, collator)
+                .thenComparing(UserSummary::id);
+        List<UserSummary> sorted = loadUsers(friendIds).values().stream().map(UserSummary::of).sorted(order).toList();
+
+        if (cursor != null) {
+            PageCursor pc = PageCursor.decode(cursor);
+            UserSummary after = new UserSummary(pc.id(), pc.key(), null);
+            sorted = sorted.stream().filter(u -> order.compare(u, after) > 0).toList();
+        }
+        boolean more = sorted.size() > size;
+        List<UserSummary> page = more ? sorted.subList(0, size) : sorted;
+        UserSummary last = page.isEmpty() ? null : page.get(page.size() - 1);
+        return new PageResponse<>(page, more ? new PageCursor(last.displayName(), last.id()).encode() : null);
+    }
+
+    // Chỉ xóa friendship; không phải bạn/không tồn tại/id sai/chính mình đều là 404
+    public void unfriend(String username, String userId) {
+        User me = userService.requireCurrent(username);
+        if (!ObjectId.isValid(userId) || mongo.remove(
+                Query.query(Criteria.where("pairKey").is(PairKey.of(me.getId(), userId))), Friendship.class)
+                .getDeletedCount() == 0) {
+            throw notFound();
+        }
     }
 
     static int checkLimit(Integer limit) {
