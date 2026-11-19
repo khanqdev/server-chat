@@ -38,6 +38,12 @@ public class User {
     private int failedLoginAttempts;
     private Instant loginLockedUntil;
 
+    // Tiểu sử ngắn (tối đa 200 ký tự); null nếu chưa đặt
+    private String bio;
+
+    // Id file avatar (module file M5 sẽ dùng); null nếu chưa có
+    private String avatarFileId;
+
     private Instant createdAt;
 
     public String getId() { return id; }
@@ -61,6 +67,10 @@ public class User {
     public void setFailedLoginAttempts(int failedLoginAttempts) { this.failedLoginAttempts = failedLoginAttempts; }
     public Instant getLoginLockedUntil() { return loginLockedUntil; }
     public void setLoginLockedUntil(Instant loginLockedUntil) { this.loginLockedUntil = loginLockedUntil; }
+    public String getBio() { return bio; }
+    public void setBio(String bio) { this.bio = bio; }
+    public String getAvatarFileId() { return avatarFileId; }
+    public void setAvatarFileId(String avatarFileId) { this.avatarFileId = avatarFileId; }
     public Instant getCreatedAt() { return createdAt; }
     public void setCreatedAt(Instant createdAt) { this.createdAt = createdAt; }
 }
