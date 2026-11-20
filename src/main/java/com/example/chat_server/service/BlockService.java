@@ -1,5 +1,7 @@
 package com.example.chat_server.service;
 
+import com.example.chat_server.dto.PageResponse;
+import com.example.chat_server.dto.UserSummary;
 import com.example.chat_server.exception.ApiException;
 import com.example.chat_server.exception.ErrorCode;
 import com.example.chat_server.model.Block;
@@ -11,6 +13,7 @@ import com.example.chat_server.repository.BlockRepository;
 import com.example.chat_server.repository.UserRepository;
 import org.bson.types.ObjectId;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.data.domain.Sort;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
@@ -19,6 +22,10 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 
 // Không phụ thuộc FriendService (tránh vòng lặp): tự xóa friendship và hủy lời mời bằng MongoTemplate
 @Service
@@ -72,6 +79,40 @@ public class BlockService {
         }
         mongo.remove(Query.query(Criteria.where("blockerId").is(me.getId()).and("blockedId").is(targetId)),
                 Block.class);
+    }
+
+    // Chỉ liệt kê người MÌNH chặn, mới nhất trước; người đã bị xóa khỏi hệ thống thì bỏ qua
+    public PageResponse<UserSummary> list(String username, String cursor, Integer limit) {
+        int size = FriendService.checkLimit(limit);
+        User me = userService.requireCurrent(username);
+        Criteria c = Criteria.where("blockerId").is(me.getId());
+        if (cursor != null) {
+            PageCursor pc = PageCursor.decode(cursor);
+            Instant ts;
+            try {
+                ts = Instant.ofEpochMilli(Long.parseLong(pc.key()));
+            } catch (NumberFormatException e) {
+                throw UserService.invalid("cursor", "cursor is invalid");
+            }
+            if (!ObjectId.isValid(pc.id())) {
+                throw UserService.invalid("cursor", "cursor is invalid");
+            }
+            c = new Criteria().andOperator(c, new Criteria().orOperator(
+                    Criteria.where("createdAt").lt(ts),
+                    Criteria.where("createdAt").is(ts).and("_id").lt(new ObjectId(pc.id()))));
+        }
+        List<Block> rows = mongo.find(Query.query(c)
+                .with(Sort.by(Sort.Direction.DESC, "createdAt", "id")).limit(size + 1), Block.class);
+        boolean more = rows.size() > size;
+        List<Block> page = more ? rows.subList(0, size) : rows;
+        Map<String, User> users = new HashMap<>();
+        userRepository.findAllById(page.stream().map(Block::getBlockedId).toList())
+                .forEach(u -> users.put(u.getId(), u));
+        List<UserSummary> items = page.stream().map(b -> users.get(b.getBlockedId()))
+                .filter(Objects::nonNull).map(UserSummary::of).toList();
+        Block last = page.isEmpty() ? null : page.get(page.size() - 1);
+        String next = more ? new PageCursor(String.valueOf(last.getCreatedAt().toEpochMilli()), last.getId()).encode() : null;
+        return new PageResponse<>(items, next);
     }
 
     public boolean isBlocked(String blockerId, String blockedId) {

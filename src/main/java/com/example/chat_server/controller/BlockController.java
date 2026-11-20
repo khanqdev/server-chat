@@ -1,5 +1,7 @@
 package com.example.chat_server.controller;
 
+import com.example.chat_server.dto.PageResponse;
+import com.example.chat_server.dto.UserSummary;
 import com.example.chat_server.service.BlockService;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.core.Authentication;
@@ -13,6 +15,13 @@ public class BlockController {
 
     public BlockController(BlockService blockService) {
         this.blockService = blockService;
+    }
+
+    @GetMapping
+    public PageResponse<UserSummary> list(Authentication auth,
+                                          @RequestParam(required = false) String cursor,
+                                          @RequestParam(required = false) Integer limit) {
+        return blockService.list(auth.getName(), cursor, limit);
     }
 
     @PutMapping("/{userId}")
