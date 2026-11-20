@@ -9,6 +9,7 @@ import com.example.chat_server.model.FriendRequest;
 import com.example.chat_server.model.FriendRequestStatus;
 import com.example.chat_server.model.Friendship;
 import com.example.chat_server.model.User;
+import com.example.chat_server.repository.BlockRepository;
 import com.example.chat_server.repository.FriendRequestRepository;
 import com.example.chat_server.repository.FriendshipRepository;
 import com.example.chat_server.repository.UserRepository;
@@ -47,6 +48,7 @@ public class FriendService {
     private final UserRepository userRepository;
     private final FriendRequestRepository requestRepository;
     private final FriendshipRepository friendshipRepository;
+    private final BlockRepository blockRepository;
     private final MongoTemplate mongo;
     private final RealtimeEventPublisher publisher;
     private final int dailyLimit;
@@ -54,6 +56,7 @@ public class FriendService {
 
     public FriendService(UserService userService, UserRepository userRepository,
                          FriendRequestRepository requestRepository, FriendshipRepository friendshipRepository,
+                         BlockRepository blockRepository,
                          MongoTemplate mongo, RealtimeEventPublisher publisher,
                          @Value("${app.friend.request-daily-limit}") int dailyLimit,
                          @Value("${app.friend.zone}") String zone) {
@@ -61,6 +64,7 @@ public class FriendService {
         this.userRepository = userRepository;
         this.requestRepository = requestRepository;
         this.friendshipRepository = friendshipRepository;
+        this.blockRepository = blockRepository;
         this.mongo = mongo;
         this.publisher = publisher;
         this.dailyLimit = dailyLimit;
@@ -73,6 +77,13 @@ public class FriendService {
             throw UserService.invalid("toUserId", "toUserId must be another user's id");
         }
         User to = userRepository.findById(toUserId).orElseThrow(this::notFound);
+        // Chặn mình thắng nếu hai bên chặn nhau; kiểm tra trước mọi trạng thái khác để không dò được quan hệ
+        if (blockRepository.existsByBlockerIdAndBlockedId(me.getId(), to.getId())) {
+            throw new ApiException(HttpStatus.CONFLICT, ErrorCode.USER_BLOCKED, "You blocked this user; unblock first");
+        }
+        if (blockRepository.existsByBlockerIdAndBlockedId(to.getId(), me.getId())) {
+            throw notFound(); // giống hệt user không tồn tại
+        }
         String pairKey = PairKey.of(me.getId(), to.getId());
 
         // Chạy tối đa hai lượt: lượt hai chỉ xảy ra khi một request song song vừa chèn trước ta
