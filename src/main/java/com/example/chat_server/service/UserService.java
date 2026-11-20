@@ -7,6 +7,7 @@ import com.example.chat_server.exception.ApiException;
 import com.example.chat_server.exception.ErrorCode;
 import com.example.chat_server.model.User;
 import com.example.chat_server.model.FriendRequestStatus;
+import com.example.chat_server.repository.BlockRepository;
 import com.example.chat_server.repository.FriendRequestRepository;
 import com.example.chat_server.repository.FriendshipRepository;
 import org.bson.types.ObjectId;
@@ -32,9 +33,12 @@ public class UserService {
     private final MongoTemplate mongoTemplate;
     private final FriendshipRepository friendshipRepository;
     private final FriendRequestRepository friendRequestRepository;
+    private final BlockRepository blockRepository;
 
     public UserService(UserRepository userRepository, MongoTemplate mongoTemplate,
-                       FriendshipRepository friendshipRepository, FriendRequestRepository friendRequestRepository) {
+                       FriendshipRepository friendshipRepository, FriendRequestRepository friendRequestRepository,
+                       BlockRepository blockRepository) {
+        this.blockRepository = blockRepository;
         this.friendshipRepository = friendshipRepository;
         this.friendRequestRepository = friendRequestRepository;
         this.userRepository = userRepository;
@@ -99,19 +103,32 @@ public class UserService {
         User me = requireCurrent(callerUsername);
         User found = userRepository.findByEmail(email.trim().toLowerCase(Locale.ROOT))
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, ErrorCode.NOT_FOUND, "User not found"));
+        requireVisible(me, found);
         return new UserRelationResponse(UserSummary.of(found), null, relationOf(me.getId(), found.getId()));
+    }
+
+    // Người đã chặn mình bị giấu: trả đúng 404 như user không tồn tại. Mình chặn họ thì vẫn thấy (relation = blocked).
+    private void requireVisible(User viewer, User target) {
+        if (blockRepository.existsByBlockerIdAndBlockedId(target.getId(), viewer.getId())
+                && !blockRepository.existsByBlockerIdAndBlockedId(viewer.getId(), target.getId())) {
+            throw new ApiException(HttpStatus.NOT_FOUND, ErrorCode.NOT_FOUND, "User not found");
+        }
     }
 
     public UserRelationResponse publicProfile(String callerUsername, String userId) {
         User me = requireCurrent(callerUsername);
         User found = (ObjectId.isValid(userId) ? userRepository.findById(userId) : java.util.Optional.<User>empty())
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, ErrorCode.NOT_FOUND, "User not found"));
+        requireVisible(me, found);
         return new UserRelationResponse(UserSummary.of(found), found.getBio(), relationOf(me.getId(), found.getId()));
     }
 
     String relationOf(String meId, String otherId) {
         if (meId.equals(otherId)) {
             return "self";
+        }
+        if (blockRepository.existsByBlockerIdAndBlockedId(meId, otherId)) {
+            return "blocked";
         }
         String pairKey = PairKey.of(meId, otherId);
         if (friendshipRepository.existsByPairKey(pairKey)) {
