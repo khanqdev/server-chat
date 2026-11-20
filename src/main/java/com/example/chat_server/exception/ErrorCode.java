@@ -20,6 +20,7 @@ public final class ErrorCode {
     public static final String ALREADY_FRIENDS = "ALREADY_FRIENDS";
     public static final String REQUEST_EXISTS = "REQUEST_EXISTS";
     public static final String FRIEND_REQUEST_LIMIT = "FRIEND_REQUEST_LIMIT";
+    public static final String USER_BLOCKED = "USER_BLOCKED";
     public static final String UPLOAD_NOT_FOUND = "UPLOAD_NOT_FOUND";
     public static final String INTERNAL_ERROR = "INTERNAL_ERROR";
 
