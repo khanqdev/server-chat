@@ -75,8 +75,9 @@ class BlockListIT extends BlockTestSupport {
     @Test
     void badLimitOrCursorIs400() throws Exception {
         User a = user("An");
-        blocks(a, "?limit=0").andExpect(status().isBadRequest());
-        blocks(a, "?limit=51").andExpect(status().isBadRequest());
+        // Contract v0.3: limit sai được đưa về mặc định 20 / cắt về 100, không báo lỗi
+        blocks(a, "?limit=0").andExpect(status().isOk());
+        blocks(a, "?limit=500").andExpect(status().isOk());
         blocks(a, "?cursor=!!!").andExpect(status().isBadRequest());
         blocks(a, "?cursor=" + new com.example.chat_server.service.PageCursor("abc", "x").encode())
                 .andExpect(status().isBadRequest());

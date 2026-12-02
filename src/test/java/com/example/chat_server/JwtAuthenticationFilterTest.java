@@ -35,7 +35,8 @@ class JwtAuthenticationFilterTest extends IntegrationTestBase {
                 .setIssuedAt(new Date(System.currentTimeMillis() - 7_200_000))
                 .setExpiration(new Date(System.currentTimeMillis() - 3_600_000))
                 .signWith(Keys.hmacShaKeyFor(Decoders.BASE64.decode(secret)), SignatureAlgorithm.HS256).compact();
+        // Token hết hạn trả TOKEN_EXPIRED để client biết cần refresh
         mvc.perform(get("/api/v1/users/me").header("Authorization", "Bearer " + expired))
-                .andExpect(status().isUnauthorized()).andExpect(jsonPath("$.error.code").value("UNAUTHORIZED"));
+                .andExpect(status().isUnauthorized()).andExpect(jsonPath("$.error.code").value("TOKEN_EXPIRED"));
     }
 }

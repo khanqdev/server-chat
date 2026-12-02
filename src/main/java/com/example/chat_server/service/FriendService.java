@@ -26,9 +26,8 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
 import java.text.Collator;
+import java.time.Duration;
 import java.time.Instant;
-import java.time.LocalDate;
-import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -41,9 +40,6 @@ import java.util.stream.Collectors;
 @Service
 public class FriendService {
 
-    // Kết quả gửi lời mời: created=false nghĩa là đã tự động chấp nhận lời mời ngược chiều
-    public record SendResult(FriendRequestDto request, boolean created) {}
-
     private final UserService userService;
     private final UserRepository userRepository;
     private final FriendRequestRepository requestRepository;
@@ -52,14 +48,13 @@ public class FriendService {
     private final MongoTemplate mongo;
     private final RealtimeEventPublisher publisher;
     private final int dailyLimit;
-    private final ZoneId zone;
+    private static final Duration LIMIT_WINDOW = Duration.ofHours(24);
 
     public FriendService(UserService userService, UserRepository userRepository,
                          FriendRequestRepository requestRepository, FriendshipRepository friendshipRepository,
                          BlockRepository blockRepository,
                          MongoTemplate mongo, RealtimeEventPublisher publisher,
-                         @Value("${app.friend.request-daily-limit}") int dailyLimit,
-                         @Value("${app.friend.zone}") String zone) {
+                         @Value("${app.friend.request-daily-limit}") int dailyLimit) {
         this.userService = userService;
         this.userRepository = userRepository;
         this.requestRepository = requestRepository;
@@ -68,10 +63,10 @@ public class FriendService {
         this.mongo = mongo;
         this.publisher = publisher;
         this.dailyLimit = dailyLimit;
-        this.zone = ZoneId.of(zone);
     }
 
-    public SendResult sendRequest(String username, String toUserId) {
+    // Luôn 201. Người kia đã mời mình thì tự chấp nhận và trả lời mời mới của mình với status accepted (contract v0.3, B4)
+    public FriendRequestDto sendRequest(String username, String toUserId) {
         User me = userService.requireCurrent(username);
         if (toUserId == null || !ObjectId.isValid(toUserId) || toUserId.equals(me.getId())) {
             throw UserService.invalid("toUserId", "toUserId must be another user's id");
@@ -97,24 +92,28 @@ public class FriendService {
                 if (pending.getFromUserId().equals(me.getId())) {
                     throw requestExists();
                 }
-                // Người kia đã mời mình: coi như đồng ý, không tính vào hạn mức ngày
-                return new SendResult(accept(pending.getId(), me), false);
             }
-
-            Instant startOfToday = LocalDate.now(zone).atStartOfDay(zone).toInstant();
-            long sentToday = mongo.count(Query.query(Criteria.where("fromUserId").is(me.getId())
-                    .and("createdAt").gte(startOfToday)), FriendRequest.class);
-            if (sentToday >= dailyLimit) {
-                throw new ApiException(HttpStatus.TOO_MANY_REQUESTS, ErrorCode.FRIEND_REQUEST_LIMIT,
-                        "Daily friend request limit reached");
-            }
+            // Tự chấp nhận cũng tính vào hạn mức (B5)
+            checkDailyLimit(me.getId());
 
             FriendRequest request = new FriendRequest();
             request.setFromUserId(me.getId());
             request.setToUserId(to.getId());
             request.setPairKey(pairKey);
-            request.setStatus(FriendRequestStatus.PENDING);
             request.setCreatedAt(Instant.now());
+            if (pending != null) {
+                // Người kia đã mời mình: đồng ý lời mời đó (gửi friend.accepted cho họ), lưu lời mời của mình là accepted
+                try {
+                    accept(pending.getId(), me);
+                } catch (ApiException e) {
+                    continue; // lời mời kia vừa bị thu hồi: đánh giá lại
+                }
+                request.setStatus(FriendRequestStatus.ACCEPTED);
+                request.setRespondedAt(request.getCreatedAt());
+                requestRepository.save(request);
+                return toDto(request, me, to);
+            }
+            request.setStatus(FriendRequestStatus.PENDING);
             try {
                 requestRepository.save(request);
             } catch (DuplicateKeyException e) {
@@ -123,7 +122,7 @@ public class FriendService {
             }
             FriendRequestDto dto = toDto(request, me, to);
             publisher.publishToUser(to, "friend.requested", dto);
-            return new SendResult(dto, true);
+            return dto;
         }
         throw requestExists();
     }
@@ -145,10 +144,24 @@ public class FriendService {
         return toDto(request, sender, recipient);
     }
 
-    public FriendRequestDto decline(String username, String requestId) {
+    public void decline(String username, String requestId) {
         User me = userService.requireCurrent(username);
-        FriendRequest r = transition(requestId, "toUserId", me.getId(), FriendRequestStatus.DECLINED);
-        return toDto(r, null, me);
+        transition(requestId, "toUserId", me.getId(), FriendRequestStatus.DECLINED);
+    }
+
+    // B5: 30 lời mời / 24 giờ trượt; Retry-After = lúc lời mời cũ nhất trong cửa sổ ra khỏi cửa sổ
+    private void checkDailyLimit(String meId) {
+        Instant now = Instant.now();
+        Query window = Query.query(Criteria.where("fromUserId").is(meId).and("createdAt").gt(now.minus(LIMIT_WINDOW)));
+        // shortcut: đếm rồi mới ghi nên hai request đúng lúc ở mức 29 có thể cùng lọt; chấp nhận với ~100 người dùng
+        if (mongo.count(window, FriendRequest.class) < dailyLimit) {
+            return;
+        }
+        FriendRequest oldest = mongo.findOne(window.with(Sort.by(Sort.Direction.ASC, "createdAt")), FriendRequest.class);
+        long retryAfter = oldest == null ? 1
+                : Math.max(1, (long) Math.ceil(Duration.between(now, oldest.getCreatedAt().plus(LIMIT_WINDOW)).toMillis() / 1000.0));
+        throw new ApiException(HttpStatus.TOO_MANY_REQUESTS, ErrorCode.FRIEND_REQUEST_LIMIT,
+                "Friend request limit reached", Map.of("retryAfterSec", retryAfter));
     }
 
     public void withdraw(String username, String requestId) {
@@ -217,6 +230,8 @@ public class FriendService {
                 .stream().flatMap(f -> f.getUserIds().stream()).filter(id -> !id.equals(me.getId())).toList();
 
         Collator collator = Collator.getInstance(Locale.forLanguageTag("vi"));
+        // Không phân biệt hoa thường và dấu (B1)
+        collator.setStrength(Collator.PRIMARY);
         Comparator<UserSummary> order = Comparator.comparing(UserSummary::displayName, collator)
                 .thenComparing(UserSummary::id);
         List<UserSummary> sorted = loadUsers(friendIds).values().stream().map(UserSummary::of).sorted(order).toList();
@@ -232,22 +247,15 @@ public class FriendService {
         return new PageResponse<>(page, more ? new PageCursor(last.displayName(), last.id()).encode() : null);
     }
 
-    // Chỉ xóa friendship; không phải bạn/không tồn tại/id sai/chính mình đều là 404
+    // B2: idempotent, không phải bạn vẫn 204; không gửi sự kiện
     public void unfriend(String username, String userId) {
         User me = userService.requireCurrent(username);
-        if (!ObjectId.isValid(userId) || mongo.remove(
-                Query.query(Criteria.where("pairKey").is(PairKey.of(me.getId(), userId))), Friendship.class)
-                .getDeletedCount() == 0) {
-            throw notFound();
-        }
+        mongo.remove(Query.query(Criteria.where("pairKey").is(PairKey.of(me.getId(), userId))), Friendship.class);
     }
 
+    // Mặc định 20, tối đa 100; lớn hơn thì cắt về 100 (B1)
     static int checkLimit(Integer limit) {
-        int size = limit == null ? 20 : limit;
-        if (size < 1 || size > 50) {
-            throw UserService.invalid("limit", "limit must be between 1 and 50");
-        }
-        return size;
+        return limit == null || limit < 1 ? 20 : Math.min(limit, 100);
     }
 
     private Map<String, User> loadUsers(Collection<String> ids) {

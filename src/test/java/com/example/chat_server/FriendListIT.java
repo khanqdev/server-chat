@@ -98,9 +98,9 @@ class FriendListIT extends FriendTestSupport {
         assertEquals(3, pages);
 
         friends(me, "").andExpect(jsonPath("$.items.length()").value(20)); // mặc định 20
-        friends(me, "?limit=0").andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error.code").value("VALIDATION_FAILED"));
-        friends(me, "?limit=51").andExpect(status().isBadRequest());
+        // Contract v0.3 (B1): limit < 1 về mặc định 20, lớn hơn 100 cắt về 100
+        friends(me, "?limit=0").andExpect(jsonPath("$.items.length()").value(20));
+        friends(me, "?limit=500").andExpect(jsonPath("$.items.length()").value(45));
         friends(me, "?cursor=***").andExpect(status().isBadRequest());
     }
 
@@ -115,10 +115,11 @@ class FriendListIT extends FriendTestSupport {
         friends(b, "").andExpect(jsonPath("$.items.length()").value(0));
         verifyNoEvents();
 
-        unfriend(a, b.getId()).andExpect(status().isNotFound()); // không còn là bạn
-        unfriend(a, "000000000000000000000000").andExpect(status().isNotFound());
-        unfriend(a, "not-an-id").andExpect(status().isNotFound());
-        unfriend(a, a.getId()).andExpect(status().isNotFound());
+        // Contract v0.3 (B2): idempotent, luôn 204
+        unfriend(a, b.getId()).andExpect(status().isNoContent()); // không còn là bạn
+        unfriend(a, "000000000000000000000000").andExpect(status().isNoContent());
+        unfriend(a, "not-an-id").andExpect(status().isNoContent());
+        unfriend(a, a.getId()).andExpect(status().isNoContent());
 
         mvc.perform(get("/api/v1/users/" + b.getId()).header("Authorization", bearer(a)))
                 .andExpect(jsonPath("$.relation").value("none"));

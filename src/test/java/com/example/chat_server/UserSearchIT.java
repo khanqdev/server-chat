@@ -47,8 +47,12 @@ class UserSearchIT extends IntegrationTestBase {
     void partialOrUnknownEmailIs404() throws Exception { // AC3, AC4
         User me = user("An");
         User b = user("Binh");
-        for (String q : new String[]{"b", "b@x", "@example.com", b.getEmail().substring(1), "nobody@example.com"}) {
+        for (String q : new String[]{b.getEmail().substring(1), "nobody@example.com"}) {
             search(me, q).andExpect(status().isNotFound()).andExpect(jsonPath("$.error.code").value("NOT_FOUND"));
+        }
+        // Contract v0.3 (A3): email sai định dạng là 400 VALIDATION_FAILED { fields: ["email"] }
+        for (String q : new String[]{"b", "b@x", "@example.com"}) {
+            search(me, q).andExpect(status().isBadRequest()).andExpect(jsonPath("$.error.details.fields[0]").value("email"));
         }
     }
 
@@ -66,9 +70,13 @@ class UserSearchIT extends IntegrationTestBase {
         pending(me, out);
         pending(in, me);
 
-        search(me, friend.getEmail()).andExpect(jsonPath("$.relation").value("friend"));
-        search(me, out.getEmail()).andExpect(jsonPath("$.relation").value("outgoing_request"));
-        search(me, in.getEmail()).andExpect(jsonPath("$.relation").value("incoming_request"));
+        // requestId chỉ có khi đang có lời mời chờ (contract v0.3, A3)
+        search(me, friend.getEmail()).andExpect(jsonPath("$.relation").value("friend"))
+                .andExpect(jsonPath("$.requestId").value(org.hamcrest.Matchers.nullValue()));
+        search(me, out.getEmail()).andExpect(jsonPath("$.relation").value("outgoing_request"))
+                .andExpect(jsonPath("$.requestId").isString());
+        search(me, in.getEmail()).andExpect(jsonPath("$.relation").value("incoming_request"))
+                .andExpect(jsonPath("$.requestId").isString());
         search(me, me.getEmail()).andExpect(jsonPath("$.relation").value("self"));
     }
 

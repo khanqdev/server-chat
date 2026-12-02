@@ -5,7 +5,6 @@ import com.example.chat_server.dto.PageResponse;
 import com.example.chat_server.dto.SendFriendRequestBody;
 import com.example.chat_server.service.FriendService;
 import org.springframework.http.HttpStatus;
-import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 
@@ -19,11 +18,11 @@ public class FriendController {
         this.friendService = friendService;
     }
 
-    // 201 khi tạo lời mời mới, 200 khi tự động chấp nhận lời mời ngược chiều
+    // Luôn 201; khi tự chấp nhận thì status = accepted (contract v0.3, B4)
     @PostMapping
-    public ResponseEntity<FriendRequestDto> send(Authentication auth, @RequestBody SendFriendRequestBody body) {
-        FriendService.SendResult result = friendService.sendRequest(auth.getName(), body.toUserId());
-        return ResponseEntity.status(result.created() ? HttpStatus.CREATED : HttpStatus.OK).body(result.request());
+    @ResponseStatus(HttpStatus.CREATED)
+    public FriendRequestDto send(Authentication auth, @RequestBody SendFriendRequestBody body) {
+        return friendService.sendRequest(auth.getName(), body.toUserId());
     }
 
     @GetMapping
@@ -46,7 +45,8 @@ public class FriendController {
     }
 
     @PostMapping("/{id}/decline")
-    public FriendRequestDto decline(Authentication auth, @PathVariable String id) {
-        return friendService.decline(auth.getName(), id);
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void decline(Authentication auth, @PathVariable String id) {
+        friendService.decline(auth.getName(), id);
     }
 }

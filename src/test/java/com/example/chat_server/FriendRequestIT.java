@@ -67,7 +67,9 @@ class FriendRequestIT extends FriendTestSupport {
         User a = user("An");
         User b = user("Binh");
         sendOk(a, b);
-        send(b, a.getId()).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("accepted"));
+        // Contract v0.3 (B4): 201, trả lời mời mới của B tới A với status accepted
+        send(b, a.getId()).andExpect(status().isCreated()).andExpect(jsonPath("$.status").value("accepted"))
+                .andExpect(jsonPath("$.from.id").value(b.getId())).andExpect(jsonPath("$.to.id").value(a.getId()));
         assertTrue(friendships.existsByPairKey(PairKey.of(a.getId(), b.getId())));
         assertTrue(requests.findByPairKeyAndStatus(PairKey.of(a.getId(), b.getId()), FriendRequestStatus.PENDING).isEmpty());
         verifyEvent(a, "friend.accepted", 1);
@@ -94,9 +96,21 @@ class FriendRequestIT extends FriendTestSupport {
             r.setCreatedAt(Instant.now());
             requests.save(r);
         }
+        // Ngoài cửa sổ 24 giờ trượt: không tính (contract v0.3, B5)
+        FriendRequest old = new FriendRequest();
+        old.setFromUserId(a.getId());
+        old.setToUserId(user("Old").getId());
+        old.setPairKey("seed-old");
+        old.setStatus(FriendRequestStatus.CANCELLED);
+        old.setCreatedAt(Instant.now().minus(java.time.Duration.ofHours(25)));
+        requests.save(old);
+
         send(a, user("B30").getId()).andExpect(status().isCreated());
         send(a, user("B31").getId()).andExpect(status().isTooManyRequests())
-                .andExpect(jsonPath("$.error.code").value("FRIEND_REQUEST_LIMIT"));
+                .andExpect(jsonPath("$.error.code").value("FRIEND_REQUEST_LIMIT"))
+                .andExpect(jsonPath("$.error.details.retryAfterSec").value(org.hamcrest.Matchers.greaterThan(86_000)))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header()
+                        .exists("Retry-After"));
     }
 
     @Test
@@ -157,7 +171,7 @@ class FriendRequestIT extends FriendTestSupport {
                 .andExpect(jsonPath("$.items[0].to.id").value(target.getId()));
         list(me, "direction=sideways").andExpect(status().isBadRequest());
         list(me, "").andExpect(status().isBadRequest());
-        list(me, "direction=incoming&limit=0").andExpect(status().isBadRequest());
+        list(me, "direction=incoming&limit=0").andExpect(status().isOk()); // về mặc định 20 (B3)
         list(me, "direction=incoming&cursor=***").andExpect(status().isBadRequest());
     }
 }

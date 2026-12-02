@@ -1,5 +1,6 @@
 package com.example.chat_server.security;
 
+import com.example.chat_server.exception.ApiException;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -16,6 +17,8 @@ import java.util.List;
 // Không đăng ký làm @Component: tạo bằng new trong SecurityConfig để khỏi chạy hai lần.
 public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
+    public static final String ERROR_CODE_ATTRIBUTE = JwtAuthenticationFilter.class.getName() + ".errorCode";
+
     private final JwtTokenProvider jwtTokenProvider;
 
     public JwtAuthenticationFilter(JwtTokenProvider jwtTokenProvider) {
@@ -27,9 +30,14 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
             throws ServletException, IOException {
         String header = request.getHeader("Authorization");
         if (header != null && header.startsWith("Bearer ")) {
-            jwtTokenProvider.getValidatedUsername(header.substring(7)).ifPresent(username ->
-                    SecurityContextHolder.getContext().setAuthentication(
-                            new UsernamePasswordAuthenticationToken(username, null, List.of())));
+            try {
+                String username = jwtTokenProvider.parse(header.substring(7)).subject();
+                SecurityContextHolder.getContext().setAuthentication(
+                        new UsernamePasswordAuthenticationToken(username, null, List.of()));
+            } catch (ApiException e) {
+                // Ghi lại mã lỗi (TOKEN_EXPIRED/UNAUTHORIZED) để entry point trả đúng mã
+                request.setAttribute(ERROR_CODE_ATTRIBUTE, e.getCode());
+            }
         }
         chain.doFilter(request, response);
     }

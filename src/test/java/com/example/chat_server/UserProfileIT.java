@@ -50,14 +50,14 @@ class UserProfileIT extends IntegrationTestBase {
                     .andExpect(jsonPath("$.error.details.fields[0]").value("displayName"));
         }
         assertEquals("An Nguyen", userRepository.findById(u.getId()).orElseThrow().getFullName());
-        patchMe(u, "{\"bio\":\"" + "x".repeat(201) + "\"}").andExpect(status().isBadRequest());
+        patchMe(u, "{\"bio\":\"" + "x".repeat(161) + "\"}").andExpect(status().isBadRequest());
     }
 
     @Test
     void avatar() throws Exception { // AC6/AC7 (S4), AC8
         User u = user("An Nguyen");
-        patchMe(u, "{\"avatarFileId\":\"abc\"}").andExpect(status().isUnprocessableEntity())
-                .andExpect(jsonPath("$.error.code").value("UPLOAD_NOT_FOUND"));
+        // Contract v0.3 (A1): avatarFileId bị bỏ qua cho tới M5
+        patchMe(u, "{\"avatarFileId\":\"abc\"}").andExpect(status().isOk()).andExpect(jsonPath("$.avatarUrl").doesNotExist());
         patchMe(u, "{\"avatarFileId\":null}").andExpect(status().isOk()).andExpect(jsonPath("$.avatarUrl").doesNotExist());
     }
 
@@ -71,15 +71,13 @@ class UserProfileIT extends IntegrationTestBase {
     }
 
     @Test
-    void forbiddenFieldsRejectedAndNothingApplied() throws Exception { // AC10
+    void unknownFieldsAreIgnored() throws Exception { // AC10, contract v0.3 (A1)
         User u = user("An Nguyen");
         for (String key : new String[]{"email", "id", "settings"}) {
-            patchMe(u, "{\"displayName\":\"Doi Ten\",\"" + key + "\":\"x\"}").andExpect(status().isBadRequest())
-                    .andExpect(jsonPath("$.error.code").value("VALIDATION_FAILED"))
-                    .andExpect(jsonPath("$.error.details.fields[0]").value(key));
+            patchMe(u, "{\"displayName\":\"Doi Ten\",\"" + key + "\":\"x\"}").andExpect(status().isOk());
         }
         User fresh = userRepository.findById(u.getId()).orElseThrow();
-        assertEquals("An Nguyen", fresh.getFullName());
+        assertEquals("Doi Ten", fresh.getFullName());
         assertEquals(u.getEmail(), fresh.getEmail());
     }
 }
