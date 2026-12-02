@@ -19,25 +19,45 @@ import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import io.github.bucket4j.Bandwidth;
+import io.github.bucket4j.Bucket;
+import io.github.bucket4j.ConsumptionProbe;
+import org.springframework.beans.factory.annotation.Value;
+
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
+import java.util.regex.Pattern;
 
 @Service
 public class UserService {
 
-    private static final Set<String> EDITABLE = Set.of("displayName", "bio", "avatarFileId");
+    public static final int BIO_MAX = 160;
+    private static final int SEARCHES_PER_MINUTE = 20;
+    private static final Pattern EMAIL = Pattern.compile("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$");
+
+    // Quan hệ giữa tôi và một người; requestId chỉ có khi đang có lời mời chờ
+    public record Relation(String relation, String requestId) {}
 
     private final UserRepository userRepository;
     private final MongoTemplate mongoTemplate;
     private final FriendshipRepository friendshipRepository;
     private final FriendRequestRepository friendRequestRepository;
     private final BlockRepository blockRepository;
+    private final boolean rateLimitEnabled;
+    // Chống dò email: 20 lần tìm / phút / người (trong bộ nhớ của một instance)
+    private final Cache<String, Bucket> searchBuckets = Caffeine.newBuilder()
+            .maximumSize(10_000).expireAfterAccess(Duration.ofMinutes(5)).build();
 
     public UserService(UserRepository userRepository, MongoTemplate mongoTemplate,
                        FriendshipRepository friendshipRepository, FriendRequestRepository friendRequestRepository,
-                       BlockRepository blockRepository) {
+                       BlockRepository blockRepository,
+                       @Value("${app.rate-limit.enabled:true}") boolean rateLimitEnabled) {
+        this.rateLimitEnabled = rateLimitEnabled;
         this.blockRepository = blockRepository;
         this.friendshipRepository = friendshipRepository;
         this.friendRequestRepository = friendRequestRepository;
@@ -53,39 +73,29 @@ public class UserService {
 
     public MeResponse updateProfile(String username, Map<String, Object> body) {
         User me = requireCurrent(username);
-        // Có key lạ (email, id, settings...) thì từ chối cả request, không áp dụng gì
-        for (String key : body.keySet()) {
-            if (!EDITABLE.contains(key)) {
-                throw invalid(key, "Field is not editable");
-            }
-        }
-
+        // Contract v0.3 (A1): trường lạ bị bỏ qua (kể cả avatarFileId cho tới M5); mọi trường sai được báo cùng lúc
         Update update = new Update();
+        List<String> invalid = new ArrayList<>();
         if (body.containsKey("displayName")) {
             String name = body.get("displayName") instanceof String s ? s.trim() : "";
             if (name.length() < 2 || name.length() > 50) {
-                throw invalid("displayName", "displayName must be 2..50 characters");
+                invalid.add("displayName");
+            } else {
+                update.set("fullName", name);
             }
-            update.set("fullName", name);
         }
         if (body.containsKey("bio")) {
             Object raw = body.get("bio");
-            if (raw != null && !(raw instanceof String)) {
-                throw invalid("bio", "bio must be a string or null");
+            String bio = raw == null ? "" : raw instanceof String s ? s.trim() : null;
+            if (bio == null || bio.length() > BIO_MAX) {
+                invalid.add("bio");
+            } else {
+                update.set("bio", bio.isEmpty() ? null : bio);
             }
-            String bio = raw == null ? "" : ((String) raw).trim();
-            if (bio.length() > 200) {
-                throw invalid("bio", "bio must be at most 200 characters");
-            }
-            update.set("bio", bio.isEmpty() ? null : bio);
         }
-        if (body.containsKey("avatarFileId")) {
-            if (body.get("avatarFileId") != null) {
-                // Chưa có module upload (M5), nên chưa file nào tồn tại để gắn làm avatar
-                throw new ApiException(HttpStatus.UNPROCESSABLE_ENTITY, ErrorCode.UPLOAD_NOT_FOUND,
-                        "Uploaded file does not exist");
-            }
-            update.set("avatarFileId", null);
+        if (!invalid.isEmpty()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+                    "Invalid fields: " + String.join(", ", invalid), Map.of("fields", invalid));
         }
 
         // Chỉ $set các trường profile, không save() cả user để khỏi đè bộ đếm khóa đăng nhập
@@ -97,14 +107,17 @@ public class UserService {
 
     // Tìm chính xác theo email (không liệt kê, không tìm một phần)
     public UserRelationResponse searchByEmail(String callerUsername, String email) {
-        if (email == null || email.isBlank() || email.length() > 254) {
-            throw invalid("email", "email is required (max 254 characters)");
-        }
         User me = requireCurrent(callerUsername);
-        User found = userRepository.findByEmail(email.trim().toLowerCase(Locale.ROOT))
+        checkSearchLimit(me.getId());
+        String normalized = email == null ? "" : email.trim().toLowerCase(Locale.ROOT);
+        if (normalized.length() > 254 || !EMAIL.matcher(normalized).matches()) {
+            throw invalid("email", "email is invalid");
+        }
+        User found = userRepository.findByEmail(normalized)
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, ErrorCode.NOT_FOUND, "User not found"));
         requireVisible(me, found);
-        return new UserRelationResponse(UserSummary.of(found), null, relationOf(me.getId(), found.getId()));
+        Relation relation = relationOf(me.getId(), found.getId());
+        return new UserRelationResponse(UserSummary.of(found), null, relation.relation(), relation.requestId());
     }
 
     // Người đã chặn mình bị giấu: trả đúng 404 như user không tồn tại. Mình chặn họ thì vẫn thấy (relation = blocked).
@@ -120,23 +133,40 @@ public class UserService {
         User found = (ObjectId.isValid(userId) ? userRepository.findById(userId) : java.util.Optional.<User>empty())
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, ErrorCode.NOT_FOUND, "User not found"));
         requireVisible(me, found);
-        return new UserRelationResponse(UserSummary.of(found), found.getBio(), relationOf(me.getId(), found.getId()));
+        Relation relation = relationOf(me.getId(), found.getId());
+        return new UserRelationResponse(UserSummary.of(found), found.getBio(), relation.relation(), relation.requestId());
     }
 
-    String relationOf(String meId, String otherId) {
+    Relation relationOf(String meId, String otherId) {
         if (meId.equals(otherId)) {
-            return "self";
+            return new Relation("self", null);
         }
         if (blockRepository.existsByBlockerIdAndBlockedId(meId, otherId)) {
-            return "blocked";
+            return new Relation("blocked", null);
         }
         String pairKey = PairKey.of(meId, otherId);
         if (friendshipRepository.existsByPairKey(pairKey)) {
-            return "friend";
+            return new Relation("friend", null);
         }
         return friendRequestRepository.findByPairKeyAndStatus(pairKey, FriendRequestStatus.PENDING)
-                .map(r -> r.getFromUserId().equals(meId) ? "outgoing_request" : "incoming_request")
-                .orElse("none");
+                .map(r -> new Relation(r.getFromUserId().equals(meId) ? "outgoing_request" : "incoming_request", r.getId()))
+                .orElse(new Relation("none", null));
+    }
+
+    private void checkSearchLimit(String meId) {
+        if (!rateLimitEnabled) {
+            return;
+        }
+        ConsumptionProbe probe = searchBuckets.get(meId, key -> Bucket.builder()
+                        .addLimit(Bandwidth.builder().capacity(SEARCHES_PER_MINUTE)
+                                .refillGreedy(SEARCHES_PER_MINUTE, Duration.ofMinutes(1)).build())
+                        .build())
+                .tryConsumeAndReturnRemaining(1);
+        if (!probe.isConsumed()) {
+            long retryAfter = Math.max(1, Duration.ofNanos(probe.getNanosToWaitForRefill()).toSeconds());
+            throw new ApiException(HttpStatus.TOO_MANY_REQUESTS, ErrorCode.RATE_LIMITED,
+                    "Too many searches", Map.of("retryAfterSec", retryAfter));
+        }
     }
 
     static ApiException invalid(String field, String message) {

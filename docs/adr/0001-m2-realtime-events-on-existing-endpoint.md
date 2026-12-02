@@ -1,6 +1,6 @@
 # ADR 0001: How M2 publishes friend events before the `/ws` endpoint exists
 
-Status: Proposed (design stage, waiting for owner approval)
+Status: Proposed (design stage, waiting for owner approval). Superseded by `docs/design/s4-profile-friends-realtime.md`: `/ws` now exists and `/ws-chat` is removed.
 
 ## Context
 

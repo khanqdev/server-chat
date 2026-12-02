@@ -1,5 +1,7 @@
 # Design: M2 Profile, user search, friends (M2-01..M2-05)
 
+> Superseded in part by `docs/design/s4-profile-friends-realtime.md` (contract v0.3): limits, auto-accept, decline, unfriend, bio length and unknown fields changed there.
+
 Status: DRAFT, waiting for owner approval. Input: `docs/requirements/m2-profile-search-friends.md` (approved), `docs/source/05-api-contract.md` v0.2 (wins on conflicts), `CLAUDE.md`.
 ADRs: `docs/adr/0001-m2-realtime-events-on-existing-endpoint.md`, `docs/adr/0002-m2-friend-data-model.md`.
 

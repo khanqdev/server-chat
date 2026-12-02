@@ -39,13 +39,17 @@ public class SecurityConfig {
                 .csrf(csrf -> csrf.disable()) // Tắt CSRF vì dùng REST API / JWT; cookie refresh là SameSite=Strict
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
-                        .requestMatchers(apiPrefix + "/auth/**", "/ws-chat/**", "/error").permitAll() // Cho phép đăng ký, đăng nhập và kết nối WS không cần token trước
+                        .requestMatchers(apiPrefix + "/auth/**", "/ws", "/error").permitAll() // Cho phép đăng ký, đăng nhập; WS xác thực bằng token trong frame CONNECT
                         .anyRequest().authenticated()
                 )
                 // Lỗi 401/403 cũng trả về đúng định dạng { error: { code, message } } của contract
                 .exceptionHandling(handling -> handling
+                        // TOKEN_EXPIRED để client biết cần refresh; còn lại là UNAUTHORIZED
                         .authenticationEntryPoint((request, response, ex) -> writeError(response, objectMapper,
-                                HttpStatus.UNAUTHORIZED, ErrorCode.UNAUTHORIZED, "Authentication is required"))
+                                HttpStatus.UNAUTHORIZED,
+                                ErrorCode.TOKEN_EXPIRED.equals(request.getAttribute(JwtAuthenticationFilter.ERROR_CODE_ATTRIBUTE))
+                                        ? ErrorCode.TOKEN_EXPIRED : ErrorCode.UNAUTHORIZED,
+                                "Authentication is required"))
                         .accessDeniedHandler((request, response, ex) -> writeError(response, objectMapper,
                                 HttpStatus.FORBIDDEN, ErrorCode.FORBIDDEN, "Access is denied"))
                 );

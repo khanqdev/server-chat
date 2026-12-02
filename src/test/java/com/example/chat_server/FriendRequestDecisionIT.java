@@ -42,7 +42,7 @@ class FriendRequestDecisionIT extends FriendTestSupport {
         User b = user("Binh");
         String id = sendOk(a, b);
         Mockito.reset(messaging);
-        act("decline", b, id).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("declined"));
+        act("decline", b, id).andExpect(status().isNoContent()); // contract v0.3 (B7)
         assertEquals(0, friendships.count());
         verifyNoEvents();
         send(a, b.getId()).andExpect(status().isCreated()); // gửi lại được
