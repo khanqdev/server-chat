@@ -72,7 +72,7 @@ public class TokenService {
                 sha256(rawRefreshToken), user.getId(), Instant.now().plusMillis(refreshExpirationMs)));
 
         AuthResponse response = new AuthResponse(
-                jwtTokenProvider.generateToken(user.getUsername()),
+                jwtTokenProvider.generateToken(user.getId()),
                 jwtTokenProvider.getExpirationSeconds(),
                 MeResponse.from(user),
                 isNewUser ? Boolean.TRUE : null);

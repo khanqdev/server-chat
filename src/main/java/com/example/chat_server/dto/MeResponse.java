@@ -35,7 +35,7 @@ public record MeResponse(
                 user.getEmail(),
                 // Accounts only exist after the email OTP (or Google's email_verified) has been checked
                 true,
-                null,
+                user.getBio(),
                 providers,
                 // Only the language is stored so far; the rest are the contract defaults until user settings exist
                 new Settings(user.getLanguageOrDefault(), "system", "everyone", true),

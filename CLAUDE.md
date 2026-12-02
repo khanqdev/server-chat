@@ -5,8 +5,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Project overview
 
 A Spring Boot 4.1.1 / Java 25 chat server: REST + OTP-based registration/login (local and Google
-Sign-In) backed by MongoDB, JWT access tokens + rotating refresh tokens, and a STOMP-over-WebSocket
-layer (SockJS) for real-time 1:1 chat, group chat, typing indicators, and WebRTC call signaling.
+Sign-In) backed by MongoDB, JWT access tokens + rotating refresh tokens, profile and friends REST
+endpoints, and a STOMP-over-WebSocket layer (plain WebSocket at `/ws`) for realtime events.
 It's a learning project (`com.example.chat_server`); code comments are written in Vietnamese and
 error messages returned to clients are Vietnamese user-facing text — keep new comments/messages in
 that style for consistency.
@@ -88,26 +88,27 @@ Configuration is environment-driven via `spring.config.import=optional:file:.env
   without it any token issued to _any_ Google app would validate. An existing local account can be
   linked to Google by matching verified email; an account can only ever link to one Google ID.
   Username is auto-generated from the email local-part when no account exists yet.
-- JWTs are HS256, carry only the username as subject (`JwtTokenProvider`), and are stateless —
+- JWTs are HS256, carry only the **user id** as subject (`JwtTokenProvider`), and are stateless —
   there's no access-token revocation; only refresh tokens are revocable (`/api/auth/logout`).
 
-### WebSocket / STOMP chat
+### REST auth and WebSocket / STOMP
 
-- `WebSocketConfig` registers a single SockJS endpoint `/ws-chat`, brokers on `/topic` (public/group)
-  and `/queue` (user-targeted), and app-prefixes inbound messages with `/app`.
+- REST auth: `JwtAuthenticationFilter` (in `SecurityConfig`) turns the Bearer JWT into an
+  `Authentication` whose name is the user id; controllers read it from `Principal`. An expired token
+  answers `401 TOKEN_EXPIRED`, anything else `401 UNAUTHORIZED`.
+- `WebSocketConfig` registers one endpoint `/ws` (plain WebSocket, **no SockJS**), a simple broker on
+  `/queue` with heartbeat 10s,10s, user prefix `/user`, app prefix `/app`.
 - Auth for WebSocket is **not** handled by Spring Security's HTTP filter chain (which `permitAll`s
-  `/ws-chat/**` — see `SecurityConfig`) but by `JwtChannelInterceptor`, a STOMP `ChannelInterceptor`:
-  it requires a `Bearer` JWT on the STOMP `CONNECT` frame, validates it, and sets the resulting
-  `Principal` on the session; subsequent `SEND`/`SUBSCRIBE` frames are rejected if no principal was
-  set at CONNECT. When touching WebSocket auth, this interceptor — not `SecurityConfig` — is the
-  place to look.
-- `ChatController` handles all STOMP destinations (`/chat.sendMessage`, `/chat.addUser`,
-  `/chat.private`, `/chat.group`, `/chat.typing`, `/chat.signal` for WebRTC offer/answer/ICE/etc.).
-  **Sender identity and timestamp always come from the authenticated `Principal`, never from the
-  client payload** (`withTrustedSender`) — don't trust `ChatMessage.sender` from the wire when adding
-  new message types. Private/group chat messages are persisted to `MessageRepository`; typing and
-  signaling messages are not persisted, just relayed.
-- `WebSocketEventListener` handles connect/disconnect lifecycle (e.g. broadcasting leave events).
+  `/ws`) but by `JwtChannelInterceptor`, a STOMP `ChannelInterceptor`: it requires a `Bearer` JWT on
+  `CONNECT`, sets the `Principal` name to the user id, and only allows subscribing to
+  `/user/queue/events` and `/user/queue/acks`. Failures become STOMP `ERROR` frames with
+  `message: <CODE>` and body `{"error":{"code":...}}` (`StompErrorHandler`), then the socket closes.
+  `WsSessionExpiry` sends `ERROR TOKEN_EXPIRED` when a connected session's token passes its `exp`.
+  When touching WebSocket auth, this interceptor — not `SecurityConfig` — is the place to look.
+- Server-to-client events go through `EventPublisher.publish(userId, type, data)` (envelope
+  `{type, ts, data}` to `/user/queue/events`). **Identity always comes from the authenticated
+  `Principal`, never from a client payload.** The old `/ws-chat` chat/typing/WebRTC code was removed in S4
+  (Kam, 2026-12-02); chat is rebuilt to the contract in its own sprint.
 
 ### Rate limiting
 
@@ -117,8 +118,8 @@ cached in a bounded Caffeine cache (`RATE_LIMIT_MAX_TRACKED_CLIENTS`, 2h expire-
 bound memory under a flood of spoofed/rotating IPs). Every request consumes from a `general` bucket;
 POSTs to specific auth endpoints (`login`/`google` share one budget, `register`/`resend-otp` share
 another, `verify` has its own) additionally consume from an endpoint-specific bucket — both must
-succeed. `/ws-chat/**` is exempt (SockJS HTTP-polling fallback legitimately makes many requests per
-logical connection). `RATE_LIMIT_SKIP_LOCALHOST=true` (the dev default) bypasses limits entirely for
+succeed. `/ws` (the WebSocket upgrade) is exempt. Search by email has its own in-memory limit of
+20/min per user (`UserService`). `RATE_LIMIT_SKIP_LOCALHOST=true` (the dev default) bypasses limits entirely for
 loopback IPs.
 
 ### Error handling
@@ -135,14 +136,14 @@ before the unique index catches it), and mail-send failures each have dedicated 
 MongoDB via Spring Data (`spring.data.mongodb.auto-index-creation=true` — required since unique
 indexes on username/email and TTL indexes on OTP/refresh-token expiry are declared on the entities,
 not created manually). Key collections/repositories: `User`, `PendingRegistration` (OTP flow,
-TTL-expired), `RefreshToken` (hash only, TTL-expired), `ChatMessage` ("messages").
+TTL-expired), `RefreshToken` (hash only, TTL-expired), `FriendRequest` ("friend_requests", partial unique index on `pairKey` while pending), `Friendship` ("friendships", unique `pairKey`).
 
 ## Stack versions
 
 - Java 25, Spring Boot 4.1.1, Maven wrapper (`./mvnw`). Do not switch to Gradle or an older JDK.
 - Frontend (not in this repo): React + Vite + TypeScript in the separate `web-chat` repo. This repo is backend only; agents here do not write frontend code.
-- Realtime: STOMP. Current code exposes `/ws-chat` (SockJS). The agreed contract moves to `/ws` with `/user/queue/events` and `/user/queue/acks`. The contract is section 3 of `docs/source/05-api-contract.md`; feature designs in `docs/design/` refine it. Do not add new realtime features on the old endpoint.
-- Note: this repo already contains some features beyond MVP1 (group chat, typing indicators, WebRTC signaling). Before building anything, check the existing code. Do not duplicate or rewrite existing features.
+- Realtime: STOMP at `/ws` with `/user/queue/events` and `/user/queue/acks`. The contract is section 3 of `docs/source/05-api-contract.md`; feature designs in `docs/design/` refine it.
+- Before building anything, check the existing code. Do not duplicate or rewrite existing features.
 
 ## Team workflow (agents in `.claude/agents/`)
 
@@ -166,7 +167,7 @@ The Lead never moves to the next stage without approval. If an agent reports a b
 - Never read, print, or commit `.env` files, JWT secrets, Google client secrets, or MongoDB connection strings. Use placeholders in docs.
 - Work on `master`. Keep commits small with clear messages, one feature per series of commits. Never push, merge, rebase or rewrite history.
 - Run `./mvnw test` (with JDK 25, see Commands) before reporting success. Do not claim tests pass without running them.
-- Respect rate-limit and auth design in this file. Do not weaken `JwtChannelInterceptor`, sender trust rules in `ChatController`, or refresh-token rotation.
+- Respect rate-limit and auth design in this file. Do not weaken `JwtChannelInterceptor`, the rule that identity comes only from the `Principal`, or refresh-token rotation.
 
 ### Repo layout for agents
 
@@ -196,7 +197,7 @@ If the contract and the current code disagree, the contract wins for new work. E
   - Done: M1-01, M1-02, M1-03, M1-04, M1-06, M1-08 (email, OTP, login, password reset, logout, Google, both FE and BE).
   - In progress: M1-05 (multi-device sessions work; message sync waits for chat), M16-02 (i18n and language switch exist; full translation pending).
   - Not started: M2 (profile, search, friends), M3 (1-1 chat), M4 (groups), M5 (files), M6 (notifications), M7 (search).
-- The repo already has group chat, typing, and WebRTC signaling code from earlier work. This code is a test version and does not match the contract. Do not extend WebRTC or calls. Calls are phase 2.
+- The earlier test code for group chat, typing and WebRTC signaling was removed in S4. Calls are phase 2.
 - Next sprint (S4, 16/11–29/11): M2-01..05 plus the realtime setup described above.
 - Demo 1 is 13/12/2026: two users chat 1-1 in realtime. If it is not running by then, the Lead cuts scope in this order: M5-03, M6-03, M4-06, M7-01.
 - Definition of done: tests pass, acceptance criteria met, code reviewed by a human (the owner or a teammate), deployed to staging. An agent's review (qa) does not replace the human review.

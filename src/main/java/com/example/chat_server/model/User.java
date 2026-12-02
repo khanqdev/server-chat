@@ -22,6 +22,9 @@ public class User {
 
     private String fullName;
 
+    // Giới thiệu ngắn, tối đa 160 ký tự; null khi trống
+    private String bio;
+
     // Null for accounts created through Google
     private String password;
 
@@ -48,6 +51,8 @@ public class User {
     public void setEmail(String email) { this.email = email; }
     public String getFullName() { return fullName; }
     public void setFullName(String fullName) { this.fullName = fullName; }
+    public String getBio() { return bio; }
+    public void setBio(String bio) { this.bio = bio; }
     public String getPassword() { return password; }
     public void setPassword(String password) { this.password = password; }
     public AuthProvider getAuthProvider() { return authProvider; }

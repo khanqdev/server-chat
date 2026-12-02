@@ -1,8 +1,9 @@
 package com.example.chat_server.security;
 
+import com.example.chat_server.exception.ApiException;
+import com.example.chat_server.exception.ErrorCode;
 import org.springframework.messaging.Message;
 import org.springframework.messaging.MessageChannel;
-import org.springframework.messaging.MessageDeliveryException;
 import org.springframework.messaging.simp.stomp.StompCommand;
 import org.springframework.messaging.simp.stomp.StompHeaderAccessor;
 import org.springframework.messaging.support.ChannelInterceptor;
@@ -11,14 +12,20 @@ import org.springframework.security.authentication.UsernamePasswordAuthenticatio
 import org.springframework.stereotype.Component;
 
 import java.util.List;
+import java.util.Set;
 
 @Component
 public class JwtChannelInterceptor implements ChannelInterceptor {
 
-    private final JwtTokenProvider jwtTokenProvider;
+    // Contract mục 3: client chỉ được subscribe hai kênh riêng của mình
+    private static final Set<String> ALLOWED_SUBSCRIPTIONS = Set.of("/user/queue/events", "/user/queue/acks");
 
-    public JwtChannelInterceptor(JwtTokenProvider jwtTokenProvider) {
+    private final JwtTokenProvider jwtTokenProvider;
+    private final WsSessionExpiry sessionExpiry;
+
+    public JwtChannelInterceptor(JwtTokenProvider jwtTokenProvider, WsSessionExpiry sessionExpiry) {
         this.jwtTokenProvider = jwtTokenProvider;
+        this.sessionExpiry = sessionExpiry;
     }
 
     @Override
@@ -28,19 +35,28 @@ public class JwtChannelInterceptor implements ChannelInterceptor {
             return message;
         }
 
-        if (StompCommand.CONNECT.equals(accessor.getCommand())) {
+        StompCommand command = accessor.getCommand();
+        if (StompCommand.CONNECT.equals(command)) {
             String authHeader = accessor.getFirstNativeHeader("Authorization");
             if (authHeader == null || !authHeader.startsWith("Bearer ")) {
-                throw new MessageDeliveryException("Thiếu Token xác thực trong kết nối WebSocket!");
+                throw new StompAuthException(ErrorCode.UNAUTHORIZED, "Thiếu token xác thực trong frame CONNECT");
             }
-
-            String username = jwtTokenProvider.getValidatedUsername(authHeader.substring(7))
-                    .orElseThrow(() -> new MessageDeliveryException("Token JWT không hợp lệ hoặc đã hết hạn!"));
-
-            accessor.setUser(new UsernamePasswordAuthenticationToken(username, null, List.of()));
-        } else if ((StompCommand.SEND.equals(accessor.getCommand()) || StompCommand.SUBSCRIBE.equals(accessor.getCommand()))
-                && accessor.getUser() == null) {
-            throw new MessageDeliveryException("Phiên WebSocket chưa được xác thực!");
+            JwtTokenProvider.AccessToken token;
+            try {
+                token = jwtTokenProvider.parse(authHeader.substring(7));
+            } catch (ApiException e) {
+                throw new StompAuthException(e.getCode(), e.getMessage());
+            }
+            // Principal = user id để convertAndSendToUser(userId, ...) tới mọi phiên của người đó
+            accessor.setUser(new UsernamePasswordAuthenticationToken(token.userId(), null, List.of()));
+            sessionExpiry.schedule(accessor.getSessionId(), token.expiresAt());
+        } else if (StompCommand.SEND.equals(command) || StompCommand.SUBSCRIBE.equals(command)) {
+            if (accessor.getUser() == null) {
+                throw new StompAuthException(ErrorCode.UNAUTHORIZED, "Phiên WebSocket chưa được xác thực");
+            }
+            if (StompCommand.SUBSCRIBE.equals(command) && !ALLOWED_SUBSCRIPTIONS.contains(accessor.getDestination())) {
+                throw new StompAuthException(ErrorCode.FORBIDDEN, "Không được subscribe kênh này");
+            }
         }
         return message;
     }

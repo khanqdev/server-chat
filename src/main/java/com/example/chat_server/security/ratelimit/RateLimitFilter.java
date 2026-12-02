@@ -73,8 +73,8 @@ public class RateLimitFilter extends OncePerRequestFilter {
         if (!properties.enabled()) {
             return true;
         }
-        // SockJS falls back to HTTP polling, which legitimately produces many requests per connection
-        return request.getRequestURI().startsWith("/ws-chat");
+        // Một request nâng cấp cho mỗi kết nối WebSocket; giới hạn ở đây chỉ làm rớt kết nối lại hợp lệ
+        return request.getRequestURI().equals("/ws");
     }
 
     @Override

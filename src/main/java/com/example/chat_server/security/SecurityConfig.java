@@ -14,6 +14,7 @@ import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
@@ -32,18 +33,25 @@ public class SecurityConfig {
     }
 
     @Bean
-    public SecurityFilterChain securityFilterChain(HttpSecurity http, ObjectMapper objectMapper) throws Exception {
+    public SecurityFilterChain securityFilterChain(HttpSecurity http, ObjectMapper objectMapper,
+                                                   JwtTokenProvider jwtTokenProvider) throws Exception {
         http
                 .csrf(csrf -> csrf.disable()) // Tắt CSRF vì dùng REST API / JWT; cookie refresh là SameSite=Strict
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
-                        .requestMatchers(apiPrefix + "/auth/**", "/ws-chat/**", "/error").permitAll() // Cho phép đăng ký, đăng nhập và kết nối WS không cần token trước
+                        .requestMatchers(apiPrefix + "/auth/**", "/ws", "/error").permitAll() // Cho phép đăng ký, đăng nhập; WS xác thực bằng token trong frame CONNECT
+
                         .anyRequest().authenticated()
                 )
+                .addFilterBefore(new JwtAuthenticationFilter(jwtTokenProvider), UsernamePasswordAuthenticationFilter.class)
                 // Lỗi 401/403 cũng trả về đúng định dạng { error: { code, message } } của contract
                 .exceptionHandling(handling -> handling
+                        // TOKEN_EXPIRED để client biết cần refresh; còn lại là UNAUTHORIZED
                         .authenticationEntryPoint((request, response, ex) -> writeError(response, objectMapper,
-                                HttpStatus.UNAUTHORIZED, ErrorCode.UNAUTHORIZED, "Authentication is required"))
+                                HttpStatus.UNAUTHORIZED,
+                                ErrorCode.TOKEN_EXPIRED.equals(request.getAttribute(JwtAuthenticationFilter.ERROR_CODE_ATTRIBUTE))
+                                        ? ErrorCode.TOKEN_EXPIRED : ErrorCode.UNAUTHORIZED,
+                                "Authentication is required"))
                         .accessDeniedHandler((request, response, ex) -> writeError(response, objectMapper,
                                 HttpStatus.FORBIDDEN, ErrorCode.FORBIDDEN, "Access is denied"))
                 );

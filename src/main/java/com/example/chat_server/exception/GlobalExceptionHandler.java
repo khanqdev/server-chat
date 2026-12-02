@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.ResponseEntity;
@@ -35,6 +36,13 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(ApiException.class)
     public ResponseEntity<ErrorBody> handleApi(ApiException ex) {
+        // Contract mục 0: lỗi 429 có header Retry-After cùng giá trị với details.retryAfterSec
+        if (ex.getStatus() == HttpStatus.TOO_MANY_REQUESTS && ex.getDetails() != null
+                && ex.getDetails().get("retryAfterSec") != null) {
+            return ResponseEntity.status(ex.getStatus())
+                    .header(HttpHeaders.RETRY_AFTER, String.valueOf(ex.getDetails().get("retryAfterSec")))
+                    .body(ErrorBody.of(ex.getCode(), ex.getMessage(), ex.getDetails()));
+        }
         return build(ex.getStatus(), ex.getCode(), ex.getMessage(), ex.getDetails());
     }
 
