@@ -5,7 +5,7 @@ Sơ đồ:
 ```
 Trình duyệt ──► https://<app>.vercel.app          (frontend tĩnh)
             ├─► /api/*  → Vercel rewrite ─► https://API_DOMAIN/api/*  (API ở /api/v1/...)  ─► Caddy ─► Spring Boot
-            └─► wss://API_DOMAIN/ws-chat/websocket (WebSocket đi thẳng) ─► Caddy ─► Spring Boot
+            └─► wss://API_DOMAIN/ws (WebSocket đi thẳng) ─► Caddy ─► Spring Boot
 MongoDB: Atlas M0 (MONGODB_URI)
 ```
 
@@ -55,8 +55,9 @@ Cập nhật phiên bản mới: `git pull && docker compose up -d --build`.
 ## 4. Kiểm tra
 
 ```bash
-curl -i https://API_DOMAIN/ws-chat/info -H "Origin: https://webchat.vercel.app"   # 200
-curl -i https://API_DOMAIN/ws-chat/info -H "Origin: https://evil.example.com"     # 403
+# 101 = được mở WebSocket, 403 = origin bị chặn (curl tự ngắt sau 3 giây)
+curl -i -m 3 --http1.1 -H "Connection: Upgrade" -H "Upgrade: websocket" -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" -H "Origin: https://webchat.vercel.app" https://API_DOMAIN/ws   # 101
+curl -i -m 3 --http1.1 -H "Connection: Upgrade" -H "Upgrade: websocket" -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" -H "Origin: https://evil.example.com" https://API_DOMAIN/ws     # 403
 ```
 
 ## Lưu ý
