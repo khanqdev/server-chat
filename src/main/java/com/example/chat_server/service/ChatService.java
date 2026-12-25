@@ -165,6 +165,18 @@ public class ChatService {
         return new PageResponse<>(items, next);
     }
 
+    // shortcut: lọc tên trong bộ nhớ trên mọi nhóm của người gọi; đủ cho ~100 người dùng
+    public List<ConversationDto> searchGroups(String username, String q, int limit) {
+        String needle = SearchText.query(q);
+        User me = userService.requireCurrent(username);
+        List<Conversation> groups = mongo.find(Query.query(Criteria.where("participants.userId").is(me.getId())
+                        .and("type").is("group"))
+                .with(Sort.by(Sort.Direction.DESC, "updatedAt", "id")), Conversation.class);
+        Map<String, User> users = usersById(groups.stream().flatMap(c -> shownUserIds(c, me.getId())).toList());
+        return groups.stream().filter(c -> SearchText.fold(groupName(c, users)).contains(needle)).limit(limit)
+                .map(c -> toDto(c, me.getId(), users)).toList();
+    }
+
     public ConversationDto createGroup(String username, CreateGroupBody body) {
         User me = userService.requireCurrent(username);
         String name = checkName(body.name() == null ? "" : body.name());

@@ -226,15 +226,8 @@ public class FriendService {
     public PageResponse<UserSummary> listFriends(String username, String cursor, Integer limit) {
         int size = checkLimit(limit);
         User me = userService.requireCurrent(username);
-        List<String> friendIds = mongo.find(Query.query(Criteria.where("userIds").is(me.getId())), Friendship.class)
-                .stream().flatMap(f -> f.getUserIds().stream()).filter(id -> !id.equals(me.getId())).toList();
-
-        Collator collator = Collator.getInstance(Locale.forLanguageTag("vi"));
-        // Không phân biệt hoa thường và dấu (B1)
-        collator.setStrength(Collator.PRIMARY);
-        Comparator<UserSummary> order = Comparator.comparing(UserSummary::displayName, collator)
-                .thenComparing(UserSummary::id);
-        List<UserSummary> sorted = loadUsers(friendIds).values().stream().map(UserSummary::of).sorted(order).toList();
+        Comparator<UserSummary> order = nameOrder();
+        List<UserSummary> sorted = sortedFriends(me.getId(), order);
 
         if (cursor != null) {
             PageCursor pc = PageCursor.decode(cursor);
@@ -245,6 +238,26 @@ public class FriendService {
         List<UserSummary> page = more ? sorted.subList(0, size) : sorted;
         UserSummary last = page.isEmpty() ? null : page.get(page.size() - 1);
         return new PageResponse<>(page, more ? new PageCursor(last.displayName(), last.id()).encode() : null);
+    }
+
+    public List<UserSummary> searchFriends(String username, String q, int limit) {
+        String needle = SearchText.query(q);
+        User me = userService.requireCurrent(username);
+        return sortedFriends(me.getId(), nameOrder()).stream()
+                .filter(u -> SearchText.fold(u.displayName()).contains(needle)).limit(limit).toList();
+    }
+
+    // Không phân biệt hoa thường và dấu (B1)
+    private static Comparator<UserSummary> nameOrder() {
+        Collator collator = Collator.getInstance(Locale.forLanguageTag("vi"));
+        collator.setStrength(Collator.PRIMARY);
+        return Comparator.comparing(UserSummary::displayName, collator).thenComparing(UserSummary::id);
+    }
+
+    private List<UserSummary> sortedFriends(String meId, Comparator<UserSummary> order) {
+        List<String> friendIds = mongo.find(Query.query(Criteria.where("userIds").is(meId)), Friendship.class)
+                .stream().flatMap(f -> f.getUserIds().stream()).filter(id -> !id.equals(meId)).toList();
+        return loadUsers(friendIds).values().stream().map(UserSummary::of).sorted(order).toList();
     }
 
     // B2: idempotent, không phải bạn vẫn 204; không gửi sự kiện
