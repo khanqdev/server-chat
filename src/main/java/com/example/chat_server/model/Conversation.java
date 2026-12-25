@@ -1,0 +1,45 @@
+package com.example.chat_server.model;
+
+import org.springframework.data.annotation.Id;
+import org.springframework.data.mongodb.core.index.CompoundIndex;
+import org.springframework.data.mongodb.core.index.Indexed;
+import org.springframework.data.mongodb.core.mapping.Document;
+
+import java.time.Instant;
+import java.util.List;
+
+// Hội thoại 1-1; pairKey unique nên mỗi cặp chỉ có một
+@Document(collection = "conversations")
+@CompoundIndex(name = "participant_updated", def = "{'participants.userId': 1, 'updatedAt': -1}")
+public class Conversation {
+
+    public record Participant(String userId, long lastReadSeq, long lastDeliveredSeq) {}
+
+    public record LastMessage(String messageId, long seq, String senderId, String text, Instant createdAt) {}
+
+    @Id
+    private String id;
+    @Indexed(unique = true)
+    private String pairKey;
+    private List<Participant> participants;
+    private long lastSeq;
+    // null cho tới khi có tin đầu tiên
+    private LastMessage lastMessage;
+    private Instant createdAt;
+    private Instant updatedAt;
+
+    public String getId() { return id; }
+    public void setId(String id) { this.id = id; }
+    public String getPairKey() { return pairKey; }
+    public void setPairKey(String pairKey) { this.pairKey = pairKey; }
+    public List<Participant> getParticipants() { return participants; }
+    public void setParticipants(List<Participant> participants) { this.participants = participants; }
+    public long getLastSeq() { return lastSeq; }
+    public void setLastSeq(long lastSeq) { this.lastSeq = lastSeq; }
+    public LastMessage getLastMessage() { return lastMessage; }
+    public void setLastMessage(LastMessage lastMessage) { this.lastMessage = lastMessage; }
+    public Instant getCreatedAt() { return createdAt; }
+    public void setCreatedAt(Instant createdAt) { this.createdAt = createdAt; }
+    public Instant getUpdatedAt() { return updatedAt; }
+    public void setUpdatedAt(Instant updatedAt) { this.updatedAt = updatedAt; }
+}

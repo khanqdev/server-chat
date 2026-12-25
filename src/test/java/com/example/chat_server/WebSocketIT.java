@@ -205,4 +205,81 @@ class WebSocketIT {
         assertThat(((Map<String, Object>) ((Map<String, Object>) event.get("data")).get("user")).get("id"))
                 .isEqualTo(binh.getId());
     }
+
+    private BlockingQueue<Frame> listen(User user, StompSession[] out, String destination) {
+        Recorder recorder = new Recorder();
+        StompSession session = connect(token(user), recorder);
+        session.subscribe(destination, recorder);
+        if (out != null) {
+            out[0] = session;
+        }
+        return recorder.errors;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> next(BlockingQueue<Frame> queue) throws InterruptedException {
+        Frame frame = queue.poll(5, TimeUnit.SECONDS);
+        assertThat(frame).isNotNull();
+        return (Map<String, Object>) frame.payload();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void messageSendAckEventsDeliveredAndRead() throws Exception {
+        User an = user("An", "an@test.vn");
+        User binh = user("Binh", "binh@test.vn");
+        String conversationId = com.jayway.jsonpath.JsonPath.read(mvc.perform(as(an, post(API + "/conversations/direct"))
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"userId\":\"" + binh.getId() + "\"}"))
+                .andReturn().getResponse().getContentAsString(), "$.id");
+
+        StompSession[] anSession = new StompSession[1];
+        StompSession[] binhSession = new StompSession[1];
+        var anAcks = listen(an, anSession, "/user/queue/acks");
+        var anEvents = listen(an, null, "/user/queue/events");
+        var binhEvents = listen(binh, binhSession, "/user/queue/events");
+        Thread.sleep(500);
+
+        String clientMsgId = java.util.UUID.randomUUID().toString();
+        Map<String, Object> send = Map.of("clientMsgId", clientMsgId, "conversationId", conversationId,
+                "type", "text", "content", "chao");
+        anSession[0].send("/app/messages.send", send);
+
+        Map<String, Object> ack = next(anAcks);
+        assertThat(ack).containsEntry("ok", true).containsEntry("clientMsgId", clientMsgId).doesNotContainKey("error");
+        Map<String, Object> message = (Map<String, Object>) ack.get("message");
+        assertThat(message).containsEntry("seq", 1).containsEntry("content", "chao");
+        for (var queue : java.util.List.of(anEvents, binhEvents)) {
+            // Kênh outbound đa luồng: không đảm bảo thứ tự giữa hai sự kiện
+            assertThat(java.util.List.of(next(queue).get("type"), next(queue).get("type")))
+                    .containsExactlyInAnyOrder("conversation.created", "message.new");
+        }
+
+        anSession[0].send("/app/messages.send", send);
+        assertThat(((Map<String, Object>) next(anAcks).get("message")).get("id")).isEqualTo(message.get("id"));
+
+        binhSession[0].send("/app/messages.delivered", Map.of("conversationId", conversationId, "seq", 1));
+        assertThat(next(anEvents)).containsEntry("type", "delivery.updated")
+                .containsEntry("data", Map.of("conversationId", conversationId, "userId", binh.getId(), "seq", 1));
+        binhSession[0].send("/app/messages.read", Map.of("conversationId", conversationId, "seq", 1));
+        assertThat(next(anEvents)).containsEntry("type", "read.updated");
+
+        anSession[0].send("/app/messages.send", Map.of("clientMsgId", clientMsgId.replace(clientMsgId.substring(0, 8), "00000000"),
+                "conversationId", "000000000000000000000000", "content", "x"));
+        Map<String, Object> failed = next(anAcks);
+        assertThat(failed).containsEntry("ok", false).containsEntry("error", Map.of("code", "NOT_FOUND"));
+        assertThat(anSession[0].isConnected()).isTrue();
+    }
+
+    @Test
+    void sendingOutsideAppIsForbiddenSoEventsCannotBeForged() throws Exception {
+        User an = user("An", "an@test.vn");
+        User binh = user("Binh", "binh@test.vn");
+        var binhEvents = listen(binh, null, "/user/queue/events");
+        Recorder attacker = new Recorder();
+        StompSession session = connect(token(an), attacker);
+        Thread.sleep(500);
+        session.send("/user/" + binh.getUsername() + "/queue/events", Map.of("type", "message.new"));
+        assertError(attacker, "FORBIDDEN");
+        assertThat(binhEvents.poll(1, TimeUnit.SECONDS)).isNull();
+    }
 }

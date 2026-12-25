@@ -14,6 +14,8 @@ public final class ErrorCode {
     public static final String GOOGLE_TOKEN_INVALID = "GOOGLE_TOKEN_INVALID";
     public static final String ACCOUNT_LINK_REQUIRED = "ACCOUNT_LINK_REQUIRED";
     public static final String FORBIDDEN = "FORBIDDEN";
+    public static final String NOT_MEMBER = "NOT_MEMBER";
+    public static final String MESSAGING_RESTRICTED = "MESSAGING_RESTRICTED";
     public static final String NOT_FOUND = "NOT_FOUND";
     public static final String EMAIL_TAKEN = "EMAIL_TAKEN";
     public static final String RATE_LIMITED = "RATE_LIMITED";

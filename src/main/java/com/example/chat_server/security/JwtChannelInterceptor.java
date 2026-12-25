@@ -4,6 +4,7 @@ import com.example.chat_server.exception.ApiException;
 import com.example.chat_server.exception.ErrorCode;
 import org.springframework.messaging.Message;
 import org.springframework.messaging.MessageChannel;
+import org.springframework.messaging.simp.SimpMessageType;
 import org.springframework.messaging.simp.stomp.StompCommand;
 import org.springframework.messaging.simp.stomp.StompHeaderAccessor;
 import org.springframework.messaging.support.ChannelInterceptor;
@@ -50,12 +51,18 @@ public class JwtChannelInterceptor implements ChannelInterceptor {
             // Principal = username để RealtimeEventPublisher (convertAndSendToUser) tới mọi phiên của người đó
             accessor.setUser(new UsernamePasswordAuthenticationToken(token.subject(), null, List.of()));
             sessionExpiry.schedule(accessor.getSessionId(), token.expiresAt());
-        } else if (StompCommand.SEND.equals(command) || StompCommand.SUBSCRIBE.equals(command)) {
+        } else if (SimpMessageType.MESSAGE.equals(accessor.getMessageType())
+                || StompCommand.SUBSCRIBE.equals(command)) {
             if (accessor.getUser() == null) {
                 throw new StompAuthException(ErrorCode.UNAUTHORIZED, "Phiên WebSocket chưa được xác thực");
             }
             if (StompCommand.SUBSCRIBE.equals(command) && !ALLOWED_SUBSCRIPTIONS.contains(accessor.getDestination())) {
                 throw new StompAuthException(ErrorCode.FORBIDDEN, "Không được subscribe kênh này");
+            }
+            // SEND (và frame MESSAGE giả) chỉ được vào /app/**; nếu không client tự đẩy sự kiện giả vào /user/... của người khác
+            if (!StompCommand.SUBSCRIBE.equals(command)
+                    && (accessor.getDestination() == null || !accessor.getDestination().startsWith("/app/"))) {
+                throw new StompAuthException(ErrorCode.FORBIDDEN, "Không được gửi tới kênh này");
             }
         }
         return message;
