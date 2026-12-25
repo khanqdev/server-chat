@@ -1,0 +1,29 @@
+# Chỉ để chạy ở máy dev: MongoDB + object storage (S3). Deploy thật dùng docker-compose.yml.
+#   docker compose -f docker-compose.local.yml up -d
+# MinIO đã gỡ image khỏi Docker Hub nên dùng VersityGW (Apache-2.0).
+services:
+  mongo:
+    image: mongo:8
+    ports:
+      - "127.0.0.1:27017:27017"
+    volumes:
+      - mongo_data:/data/db
+
+  storage:
+    image: versity/versitygw:v1.12.0
+    # Với backend posix, mỗi thư mục con là một bucket
+    entrypoint: ["sh", "-c", "mkdir -p /data/webchat && exec versitygw --port :9000 posix /data"]
+    environment:
+      # Khóa giả chỉ dùng ở máy dev
+      ROOT_ACCESS_KEY: localdev
+      ROOT_SECRET_KEY: localdev-secret
+      # Trình duyệt PUT thẳng vào storage nên cần CORS
+      VGW_CORS_ALLOW_ORIGIN: "*"
+    ports:
+      - "127.0.0.1:9000:9000"
+    volumes:
+      - storage_data:/data
+
+volumes:
+  mongo_data:
+  storage_data:

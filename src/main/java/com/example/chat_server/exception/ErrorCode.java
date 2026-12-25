@@ -29,6 +29,11 @@ public final class ErrorCode {
     public static final String NOT_FRIENDS = "NOT_FRIENDS";
     public static final String NOT_SENDER = "NOT_SENDER";
     public static final String RECALL_WINDOW_EXPIRED = "RECALL_WINDOW_EXPIRED";
+    public static final String OWNER_MUST_TRANSFER = "OWNER_MUST_TRANSFER";
+    public static final String CONVERSATION_DISSOLVED = "CONVERSATION_DISSOLVED";
+    public static final String FILE_TOO_LARGE = "FILE_TOO_LARGE";
+    public static final String FILE_TYPE_BLOCKED = "FILE_TYPE_BLOCKED";
+    public static final String FILE_MISMATCH = "FILE_MISMATCH";
     public static final String INTERNAL_ERROR = "INTERNAL_ERROR";
 
     private ErrorCode() {}
