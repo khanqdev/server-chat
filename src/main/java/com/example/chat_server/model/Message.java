@@ -6,6 +6,8 @@ import org.springframework.data.mongodb.core.index.CompoundIndexes;
 import org.springframework.data.mongodb.core.mapping.Document;
 
 import java.time.Instant;
+import java.util.List;
+import java.util.Map;
 
 @Document(collection = "messages")
 @CompoundIndexes({
@@ -13,6 +15,9 @@ import java.time.Instant;
         @CompoundIndex(name = "uniq_client_msg", def = "{'senderId': 1, 'clientMsgId': 1}", unique = true)
 })
 public class Message {
+
+    public record SystemInfo(String event, String actorId, List<String> targetIds) {}
+
     @Id
     private String id;
     private String conversationId;
@@ -21,7 +26,24 @@ public class Message {
     private String clientMsgId;
     private String content;
     private Instant createdAt;
+    // null = "text" (tài liệu S5)
+    private String type;
+    private SystemInfo system;
+    private String replyToId;
+    // userId -> loại reaction; null = chưa có
+    private Map<String, String> reactions;
+    private boolean recalled;
 
+    public String getReplyToId() { return replyToId; }
+    public void setReplyToId(String replyToId) { this.replyToId = replyToId; }
+    public Map<String, String> getReactions() { return reactions == null ? Map.of() : reactions; }
+    public boolean isRecalled() { return recalled; }
+
+    public boolean isSystem() { return "system".equals(type); }
+    public String getType() { return type; }
+    public void setType(String type) { this.type = type; }
+    public SystemInfo getSystem() { return system; }
+    public void setSystem(SystemInfo system) { this.system = system; }
     public String getId() { return id; }
     public void setId(String id) { this.id = id; }
     public String getConversationId() { return conversationId; }

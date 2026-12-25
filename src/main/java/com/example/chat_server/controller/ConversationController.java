@@ -33,6 +33,23 @@ public class ConversationController {
         return ResponseEntity.status(result.created() ? HttpStatus.CREATED : HttpStatus.OK).body(result.conversation());
     }
 
+    @PostMapping("/group")
+    @ResponseStatus(HttpStatus.CREATED)
+    public ConversationDto createGroup(Authentication auth, @RequestBody CreateGroupBody body) {
+        return chatService.createGroup(auth.getName(), body);
+    }
+
+    @PostMapping("/{id}/members")
+    public ConversationDto addMembers(Authentication auth, @PathVariable String id, @RequestBody AddMembersBody body) {
+        return chatService.addMembers(auth.getName(), id, body.userIds());
+    }
+
+    @DeleteMapping("/{id}/members/{userId}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void removeMember(Authentication auth, @PathVariable String id, @PathVariable String userId) {
+        chatService.removeMember(auth.getName(), id, userId);
+    }
+
     @GetMapping("/{id}")
     public ConversationDto get(Authentication auth, @PathVariable String id) {
         return chatService.get(auth.getName(), id);
