@@ -7,6 +7,7 @@ import org.springframework.data.mongodb.core.mapping.Document;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 
 @Document(collection = "messages")
 @CompoundIndexes({
@@ -28,6 +29,15 @@ public class Message {
     // null = "text" (tài liệu S5)
     private String type;
     private SystemInfo system;
+    private String replyToId;
+    // userId -> loại reaction; null = chưa có
+    private Map<String, String> reactions;
+    private boolean recalled;
+
+    public String getReplyToId() { return replyToId; }
+    public void setReplyToId(String replyToId) { this.replyToId = replyToId; }
+    public Map<String, String> getReactions() { return reactions == null ? Map.of() : reactions; }
+    public boolean isRecalled() { return recalled; }
 
     public boolean isSystem() { return "system".equals(type); }
     public String getType() { return type; }

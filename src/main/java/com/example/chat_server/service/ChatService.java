@@ -36,7 +36,7 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
-// Chat 1-1 và nhóm (M3, M4-01..03). Người gọi luôn là username trong token.
+// Chat 1-1 và nhóm (M3, M4-01..03), trả lời, reaction, thu hồi (M3-05..07). Người gọi luôn là username trong token.
 @Service
 public class ChatService {
 
@@ -46,6 +46,8 @@ public class ChatService {
     private static final int NAME_MAX = 100;
     // senderId giả của tin hệ thống, để không đụng index unique (senderId, clientMsgId)
     private static final String SYSTEM_SENDER = "system";
+    private static final Duration RECALL_WINDOW = Duration.ofHours(24);
+    private static final Set<String> REACTIONS = Set.of("like", "love", "haha", "wow", "sad", "angry");
     private static final int SEND_LIMIT = 20;
     private static final long SEND_WINDOW_MS = 10_000;
     private static final long SEND_BLOCK_MS = 30_000;
@@ -294,8 +296,7 @@ public class ChatService {
         if (!forward) {
             Collections.reverse(rows);
         }
-        Map<String, User> users = usersById(rows.stream().flatMap(ChatService::userIdsOf).toList());
-        return new MessageHistory(rows.stream().map(m -> toDto(m, users)).toList(), more);
+        return new MessageHistory(toDtos(rows, c, me.getId()), more);
     }
 
     public SendResult send(String username, String conversationId, SendMessageBody body) {
@@ -316,12 +317,12 @@ public class ChatService {
         if (body.attachmentFileIds() != null && !body.attachmentFileIds().isEmpty()) {
             throw UserService.invalid("attachmentFileIds", "attachments are not supported yet");
         }
-        if (body.replyToId() != null) {
-            throw UserService.invalid("replyToId", "replies are not supported yet");
-        }
         String content = body.content() == null ? "" : body.content().strip();
         if (content.isEmpty() || content.length() > CONTENT_MAX) {
             throw UserService.invalid("content", "content must be 1 to " + CONTENT_MAX + " characters");
+        }
+        if (body.replyToId() != null) {
+            checkReplyTarget(body.replyToId(), c, me.getId());
         }
         User peer = null;
         if (!c.isGroup()) {
@@ -335,6 +336,7 @@ public class ChatService {
         m.setSenderId(me.getId());
         m.setClientMsgId(clientMsgId);
         m.setContent(content);
+        m.setReplyToId(body.replyToId());
         m.setCreatedAt(now());
         // Lọc theo thành viên: vừa bị xóa thì không gửi được. Danh sách người nhận lấy đúng lúc cấp seq.
         Conversation at = mongo.findAndModify(
@@ -363,7 +365,7 @@ public class ChatService {
                     "conversation.created");
         }
         publishMessage(at, m, users);
-        return new SendResult(toDto(m, users), true);
+        return new SendResult(toDtos(List.of(m), at, me.getId()).get(0), true);
     }
 
     // true nếu đây là tin đầu tiên của hội thoại
@@ -411,14 +413,101 @@ public class ChatService {
 
     // Chỉ tới thành viên thấy được tin; dựng DTO riêng cho từng người xem
     private void publishMessage(Conversation c, Message m, Map<String, User> members) {
+        Message original = m.getReplyToId() == null ? null : messages.findById(m.getReplyToId()).orElse(null);
         Map<String, User> users = new HashMap<>(members);
-        users.putAll(usersById(userIdsOf(m).filter(id -> !members.containsKey(id)).toList()));
+        users.putAll(usersById(Stream.of(m, original).filter(Objects::nonNull).flatMap(ChatService::userIdsOf)
+                .filter(id -> !members.containsKey(id)).toList()));
         for (Conversation.Participant p : c.getParticipants()) {
             User u = members.get(p.userId());
             if (u != null && p.visibleAfter() < m.getSeq()) {
-                publisher.publishToUser(u, "message.new", toDto(m, users));
+                publisher.publishToUser(u, "message.new", toDto(m, original, p, users));
             }
         }
+    }
+
+    private void checkReplyTarget(String replyToId, Conversation c, String meId) {
+        Message target = ObjectId.isValid(replyToId) ? messages.findById(replyToId).orElse(null) : null;
+        if (target == null || !target.getConversationId().equals(c.getId())
+                || target.getSeq() <= participant(c, meId).visibleAfter()
+                || target.isSystem() || target.isRecalled()) {
+            throw UserService.invalid("replyToId", "cannot reply to this message");
+        }
+    }
+
+    private record Visible(Message message, Conversation conversation) {}
+
+    // Tin mà người gọi được thấy: không phải thành viên 403, tin trước khi vào nhóm 404
+    private Visible requireVisible(String messageId, User me) {
+        Message m = ObjectId.isValid(messageId) ? messages.findById(messageId).orElse(null) : null;
+        if (m == null) {
+            throw notFound("Message not found");
+        }
+        Conversation c = requireMember(m.getConversationId(), me);
+        if (m.getSeq() <= participant(c, me.getId()).visibleAfter()) {
+            throw notFound("Message not found");
+        }
+        return new Visible(m, c);
+    }
+
+    public MessageDto recall(String username, String messageId) {
+        User me = userService.requireCurrent(username);
+        Visible v = requireVisible(messageId, me);
+        Message m = v.message();
+        if (!me.getId().equals(m.getSenderId())) {
+            throw new ApiException(HttpStatus.FORBIDDEN, ErrorCode.NOT_SENDER, "Only the sender can recall a message");
+        }
+        if (!m.isRecalled()) {
+            if (m.getCreatedAt().isBefore(Instant.now().minus(RECALL_WINDOW))) {
+                throw unprocessable(ErrorCode.RECALL_WINDOW_EXPIRED, "Recall is only allowed within 24 hours");
+            }
+            boolean changed = mongo.updateFirst(Query.query(Criteria.where("id").is(m.getId()).and("recalled").ne(true)),
+                    new Update().set("recalled", true).unset("content").unset("reactions"), Message.class)
+                    .getModifiedCount() > 0;
+            mongo.updateFirst(Query.query(Criteria.where("id").is(m.getConversationId())
+                            .and("lastMessage.messageId").is(m.getId())),
+                    new Update().set("lastMessage.recalled", true).unset("lastMessage.text"), Conversation.class);
+            m = messages.findById(m.getId()).orElseThrow();
+            if (changed) {
+                publishToViewers(v.conversation(), m.getSeq(), "message.recalled",
+                        Map.of("conversationId", m.getConversationId(), "messageId", m.getId(), "seq", m.getSeq()));
+            }
+        }
+        return toDtos(List.of(m), v.conversation(), me.getId()).get(0);
+    }
+
+    // type null = gỡ reaction
+    public MessageDto react(String username, String messageId, String type) {
+        User me = userService.requireCurrent(username);
+        Visible v = requireVisible(messageId, me);
+        Message m = v.message();
+        if (type != null && !REACTIONS.contains(type)) {
+            throw UserService.invalid("type", "unknown reaction type");
+        }
+        if (m.isSystem() || m.isRecalled()) {
+            throw UserService.invalid("messageId", "cannot react to this message");
+        }
+        // Chặn chỉ áp dụng cho chat 1-1; gỡ reaction thì luôn được
+        if (type != null && !v.conversation().isGroup()) {
+            checkMayMessage(me.getId(), peerId(v.conversation(), me.getId()));
+        }
+        String field = "reactions." + me.getId();
+        boolean changed = mongo.updateFirst(Query.query(Criteria.where("id").is(m.getId()).and("recalled").ne(true)),
+                type == null ? new Update().unset(field) : new Update().set(field, type), Message.class)
+                .getModifiedCount() > 0;
+        m = messages.findById(m.getId()).orElseThrow();
+        if (changed) {
+            Map<String, Object> data = new HashMap<>(Map.of("conversationId", m.getConversationId(),
+                    "messageId", m.getId(), "reactions", reactionCounts(m), "userId", me.getId()));
+            data.put("type", type);
+            publishToViewers(v.conversation(), m.getSeq(), "reaction.updated", data);
+        }
+        return toDtos(List.of(m), v.conversation(), me.getId()).get(0);
+    }
+
+    private void publishToViewers(Conversation c, long seq, String type, Object data) {
+        usersById(c.getParticipants().stream().filter(p -> p.visibleAfter() < seq)
+                .map(Conversation.Participant::userId).toList())
+                .values().forEach(u -> publisher.publishToUser(u, type, data));
     }
 
     public void delivered(String username, String conversationId, Long seq) {
@@ -504,7 +593,7 @@ public class ChatService {
         if (!old.getConversationId().equals(c.getId())) {
             throw UserService.invalid("clientMsgId", "clientMsgId was used in another conversation");
         }
-        return new SendResult(toDto(old, usersById(userIdsOf(old).toList())), false);
+        return new SendResult(toDtos(List.of(old), c, me.getId()).get(0), false);
     }
 
     private void checkSendLimit(String meId) {
@@ -600,14 +689,42 @@ public class ChatService {
         return Stream.of(m.getSenderId());
     }
 
-    private static MessageDto toDto(Message m, Map<String, User> users) {
+    private List<MessageDto> toDtos(List<Message> rows, Conversation c, String viewerId) {
+        List<String> replyIds = rows.stream().map(Message::getReplyToId).filter(Objects::nonNull).distinct().toList();
+        Map<String, Message> originals = new HashMap<>();
+        if (!replyIds.isEmpty()) {
+            messages.findAllById(replyIds).forEach(o -> originals.put(o.getId(), o));
+        }
+        Map<String, User> users = usersById(Stream.concat(rows.stream(), originals.values().stream())
+                .flatMap(ChatService::userIdsOf).toList());
+        Conversation.Participant viewer = participant(c, viewerId);
+        return rows.stream().map(m -> toDto(m, originals.get(m.getReplyToId()), viewer, users)).toList();
+    }
+
+    private static Map<String, Integer> reactionCounts(Message m) {
+        Map<String, Integer> counts = new HashMap<>();
+        m.getReactions().values().forEach(type -> counts.merge(type, 1, Integer::sum));
+        return counts;
+    }
+
+    private static MessageDto toDto(Message m, Message original, Conversation.Participant viewer,
+                                    Map<String, User> users) {
         MessageDto.SystemEvent system = !m.isSystem() ? null : new MessageDto.SystemEvent(m.getSystem().event(),
                 summary(users, m.getSystem().actorId()),
                 m.getSystem().targetIds().stream().map(id -> summary(users, id)).filter(Objects::nonNull).toList(),
                 Map.of());
+        MessageDto.ReplyTo replyTo = null;
+        if (original != null) {
+            // Tin gốc gửi trước khi người xem vào nhóm: không lộ người gửi lẫn nội dung
+            boolean hidden = original.getSeq() <= viewer.visibleAfter();
+            replyTo = new MessageDto.ReplyTo(original.getId(), original.getSeq(),
+                    hidden ? null : summary(users, original.getSenderId()),
+                    hidden || original.isRecalled() ? null : preview(original.getContent()), "text");
+        }
         return new MessageDto(m.getId(), m.getConversationId(), m.getSeq(), m.isSystem() ? null : m.getClientMsgId(),
                 m.isSystem() ? null : summary(users, m.getSenderId()), m.isSystem() ? "system" : "text",
-                m.getContent(), List.of(), system, null, Map.of(), null, false, m.getCreatedAt());
+                m.getContent(), List.of(), system, replyTo, reactionCounts(m),
+                m.getReactions().get(viewer.userId()), m.isRecalled(), m.getCreatedAt());
     }
 
     private static String peerId(Conversation c, String meId) {

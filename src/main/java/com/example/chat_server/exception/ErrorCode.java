@@ -27,6 +27,8 @@ public final class ErrorCode {
     public static final String GROUP_TOO_SMALL = "GROUP_TOO_SMALL";
     public static final String GROUP_FULL = "GROUP_FULL";
     public static final String NOT_FRIENDS = "NOT_FRIENDS";
+    public static final String NOT_SENDER = "NOT_SENDER";
+    public static final String RECALL_WINDOW_EXPIRED = "RECALL_WINDOW_EXPIRED";
     public static final String INTERNAL_ERROR = "INTERNAL_ERROR";
 
     private ErrorCode() {}
