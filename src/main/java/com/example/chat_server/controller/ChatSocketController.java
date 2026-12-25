@@ -1,14 +1,17 @@
 package com.example.chat_server.controller;
 
+import com.example.chat_server.dto.FocusBody;
 import com.example.chat_server.dto.MessageAck;
 import com.example.chat_server.dto.SendMessageBody;
 import com.example.chat_server.dto.SeqBody;
 import com.example.chat_server.exception.ApiException;
 import com.example.chat_server.exception.ErrorCode;
 import com.example.chat_server.service.ChatService;
+import com.example.chat_server.service.FocusRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.messaging.converter.MessageConversionException;
+import org.springframework.messaging.handler.annotation.Header;
 import org.springframework.messaging.handler.annotation.MessageExceptionHandler;
 import org.springframework.messaging.handler.annotation.MessageMapping;
 import org.springframework.messaging.simp.annotation.SendToUser;
@@ -23,8 +26,10 @@ public class ChatSocketController {
     private static final Logger log = LoggerFactory.getLogger(ChatSocketController.class);
 
     private final ChatService chatService;
+    private final FocusRegistry focusRegistry;
 
-    public ChatSocketController(ChatService chatService) {
+    public ChatSocketController(ChatService chatService, FocusRegistry focusRegistry) {
+        this.focusRegistry = focusRegistry;
         this.chatService = chatService;
     }
 
@@ -52,6 +57,12 @@ public class ChatSocketController {
     @MessageMapping("/messages.read")
     public void read(SeqBody body, Principal principal) {
         chatService.read(principal.getName(), body.conversationId(), body.seq());
+    }
+
+    // Chỉ dùng để quyết định có gửi push; gắn theo phiên, không theo dữ liệu client tự khai là ai
+    @MessageMapping("/focus")
+    public void focus(FocusBody body, @Header("simpSessionId") String sessionId) {
+        focusRegistry.focus(sessionId, body.conversationId());
     }
 
     // Body không đọc được thì không biết clientMsgId

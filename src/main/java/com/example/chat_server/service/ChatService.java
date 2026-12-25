@@ -5,6 +5,7 @@ import com.example.chat_server.exception.ApiException;
 import com.example.chat_server.exception.ErrorCode;
 import com.example.chat_server.model.Conversation;
 import com.example.chat_server.model.Message;
+import com.example.chat_server.model.StoredFile;
 import com.example.chat_server.model.User;
 import com.example.chat_server.repository.ConversationRepository;
 import com.example.chat_server.repository.FriendshipRepository;
@@ -44,6 +45,8 @@ public class ChatService {
     private static final int PREVIEW_MAX = 100;
     private static final int GROUP_MAX = 100;
     private static final int NAME_MAX = 100;
+    private static final int IMAGES_MAX = 20;
+    private static final String DISSOLVED = "dissolved";
     // senderId giả của tin hệ thống, để không đụng index unique (senderId, clientMsgId)
     private static final String SYSTEM_SENDER = "system";
     private static final Duration RECALL_WINDOW = Duration.ofHours(24);
@@ -67,6 +70,8 @@ public class ChatService {
     private final FriendshipRepository friendships;
     private final MongoTemplate mongo;
     private final RealtimeEventPublisher publisher;
+    private final UploadService uploads;
+    private final PushService push;
     private final boolean rateLimitEnabled;
     // Trong bộ nhớ của một instance; hết 1 phút không gửi thì quên (dài hơn thời gian chặn 30 giây)
     private final Cache<String, SendWindow> sendWindows = Caffeine.newBuilder()
@@ -74,7 +79,7 @@ public class ChatService {
 
     public ChatService(UserService userService, BlockService blockService, UserRepository userRepository,
                        ConversationRepository conversations, MessageRepository messages, MongoTemplate mongo,
-                       FriendshipRepository friendships, RealtimeEventPublisher publisher,
+                       FriendshipRepository friendships, RealtimeEventPublisher publisher, UploadService uploads, PushService push,
                        @Value("${app.rate-limit.enabled:true}") boolean rateLimitEnabled) {
         this.userService = userService;
         this.blockService = blockService;
@@ -84,6 +89,8 @@ public class ChatService {
         this.friendships = friendships;
         this.mongo = mongo;
         this.publisher = publisher;
+        this.uploads = uploads;
+        this.push = push;
         this.rateLimitEnabled = rateLimitEnabled;
     }
 
@@ -158,12 +165,21 @@ public class ChatService {
         return new PageResponse<>(items, next);
     }
 
+    // shortcut: lọc tên trong bộ nhớ trên mọi nhóm của người gọi; đủ cho ~100 người dùng
+    public List<ConversationDto> searchGroups(String username, String q, int limit) {
+        String needle = SearchText.query(q);
+        User me = userService.requireCurrent(username);
+        List<Conversation> groups = mongo.find(Query.query(Criteria.where("participants.userId").is(me.getId())
+                        .and("type").is("group"))
+                .with(Sort.by(Sort.Direction.DESC, "updatedAt", "id")), Conversation.class);
+        Map<String, User> users = usersById(groups.stream().flatMap(c -> shownUserIds(c, me.getId())).toList());
+        return groups.stream().filter(c -> SearchText.fold(groupName(c, users)).contains(needle)).limit(limit)
+                .map(c -> toDto(c, me.getId(), users)).toList();
+    }
+
     public ConversationDto createGroup(String username, CreateGroupBody body) {
         User me = userService.requireCurrent(username);
-        String name = body.name() == null ? "" : body.name().strip();
-        if (name.length() > NAME_MAX) {
-            throw UserService.invalid("name", "name must be at most " + NAME_MAX + " characters");
-        }
+        String name = checkName(body.name() == null ? "" : body.name());
         Set<String> memberIds = idSet(body.memberIds(), "memberIds");
         memberIds.remove(me.getId());
         if (memberIds.size() < 2) {
@@ -175,6 +191,10 @@ public class ChatService {
         requireFriends(me.getId(), memberIds);
 
         Conversation c = new Conversation();
+        c.setId(new ObjectId().toHexString());
+        if (body.avatarFileId() != null) {
+            c.setAvatar(claimAvatar(me.getId(), c.getId(), body.avatarFileId()));
+        }
         c.setType("group");
         c.setPairKey("group:" + new ObjectId());
         c.setName(name.isEmpty() ? null : name);
@@ -187,7 +207,7 @@ public class ChatService {
         c.setParticipants(all.stream()
                 .map(id -> new Conversation.Participant(id, 0, 0, 0L, c.getCreatedAt())).toList());
         conversations.insert(c);
-        Message system = insertSystem(c, "group.created", me.getId(), List.copyOf(memberIds));
+        Message system = insertSystem(c, c.getLastSeq(), "group.created", me.getId(), List.copyOf(memberIds), null);
 
         Conversation fresh = conversations.findById(c.getId()).orElseThrow();
         Map<String, User> users = usersById(all);
@@ -222,6 +242,7 @@ public class ChatService {
                     new Document("$concatArrays", List.of("$participants", participants)))
                     .append("lastSeq", new Document("$add", List.of("$lastSeq", 1L)));
             Conversation updated = mongo.findAndModify(Query.query(Criteria.where("id").is(c.getId())
+                            .and("status").ne(DISSOLVED)
                             .and("participants.userId").nin(added)
                             .and("participants." + (GROUP_MAX - added.size())).exists(false)),
                     AggregationUpdate.from(List.of(Aggregation.stage(new Document("$set", set)))),
@@ -229,7 +250,7 @@ public class ChatService {
             if (updated == null) {
                 continue; // có người thêm cùng lúc: đọc lại rồi xét tiếp
             }
-            Message system = insertSystem(updated, "member.added", me.getId(), added);
+            Message system = insertSystem(updated, updated.getLastSeq(), "member.added", me.getId(), added, null);
             Conversation fresh = conversations.findById(c.getId()).orElseThrow();
             Map<String, User> users = usersById(memberIds(fresh));
             publishConversation(fresh, users, added, "conversation.created");
@@ -247,19 +268,133 @@ public class ChatService {
             throw UserService.invalid("userId", "the owner cannot be removed");
         }
         Conversation updated = mongo.findAndModify(
-                Query.query(Criteria.where("id").is(c.getId()).and("participants.userId").is(userId)),
+                Query.query(Criteria.where("id").is(c.getId()).and("status").ne(DISSOLVED)
+                        .and("participants.userId").is(userId)),
                 new Update().pull("participants", new Document("userId", userId)).inc("lastSeq", 1),
                 FindAndModifyOptions.options().returnNew(true), Conversation.class);
         if (updated == null) {
             return; // không phải thành viên
         }
-        Message system = insertSystem(updated, "member.removed", me.getId(), List.of(userId));
+        Message system = insertSystem(updated, updated.getLastSeq(), "member.removed", me.getId(), List.of(userId), null);
         Conversation fresh = conversations.findById(c.getId()).orElseThrow();
         Map<String, User> users = usersById(memberIds(fresh));
         userRepository.findById(userId).ifPresent(removed -> publisher.publishToUser(removed, "conversation.removed",
                 Map.of("conversationId", c.getId(), "reason", "removed")));
         publishConversation(fresh, users, memberIds(updated), "conversation.updated");
         publishMessage(updated, system, users);
+    }
+
+    public void leave(String username, String conversationId, String newOwnerId) {
+        User me = userService.requireCurrent(username);
+        while (true) {
+            Conversation c = requireMember(conversationId, me);
+            requireGroup(c);
+            requireActive(c);
+            boolean owner = me.getId().equals(c.getOwnerId());
+            Criteria filter = Criteria.where("id").is(c.getId()).and("status").ne(DISSOLVED);
+            // Trưởng nhóm: chuyển quyền và rời trong một thao tác
+            Update update = new Update().pull("participants", new Document("userId", me.getId()))
+                    .inc("lastSeq", owner ? 2 : 1);
+            if (owner) {
+                if (newOwnerId == null) {
+                    throw unprocessable(ErrorCode.OWNER_MUST_TRANSFER, "Choose a new owner before leaving");
+                }
+                if (newOwnerId.equals(me.getId()) || !memberIds(c).contains(newOwnerId)) {
+                    throw UserService.invalid("newOwnerId", "newOwnerId must be another member");
+                }
+                filter.and("ownerId").is(me.getId()).and("participants.userId").all(me.getId(), newOwnerId);
+                update.set("ownerId", newOwnerId);
+            } else {
+                filter.and("ownerId").ne(me.getId()).and("participants.userId").is(me.getId());
+            }
+            Conversation updated = mongo.findAndModify(Query.query(filter), update,
+                    FindAndModifyOptions.options().returnNew(true), Conversation.class);
+            if (updated == null) {
+                continue; // nhóm vừa đổi: đọc lại rồi xét tiếp
+            }
+            List<Message> system = new ArrayList<>();
+            system.add(insertSystem(updated, updated.getLastSeq() - (owner ? 1 : 0), "member.left", me.getId(),
+                    List.of(), null));
+            if (owner) {
+                system.add(insertSystem(updated, updated.getLastSeq(), "owner.transferred", me.getId(),
+                        List.of(newOwnerId), null));
+            }
+            publisher.publishToUser(me, "conversation.removed",
+                    Map.of("conversationId", c.getId(), "reason", "left"));
+            publishChange(updated, system);
+            return;
+        }
+    }
+
+    public void dissolve(String username, String conversationId) {
+        User me = userService.requireCurrent(username);
+        Conversation c = requireOwnedGroup(conversationId, me);
+        Conversation updated = mongo.findAndModify(
+                Query.query(Criteria.where("id").is(c.getId()).and("status").ne(DISSOLVED).and("ownerId").is(me.getId())),
+                new Update().set("status", DISSOLVED).inc("lastSeq", 1),
+                FindAndModifyOptions.options().returnNew(true), Conversation.class);
+        if (updated == null) {
+            throw dissolved();
+        }
+        publishChange(updated, List.of(insertSystem(updated, updated.getLastSeq(), "group.dissolved", me.getId(),
+                List.of(), null)));
+    }
+
+    public ConversationDto updateGroup(String username, String conversationId, UpdateGroupBody body) {
+        User me = userService.requireCurrent(username);
+        Conversation c = requireOwnedGroup(conversationId, me);
+        String name = body.name() == null ? null : checkName(body.name());
+        boolean rename = name != null && !name.equals(Objects.requireNonNullElse(c.getName(), ""));
+        boolean newAvatar = body.avatarFileId() != null
+                && (c.getAvatar() == null || !body.avatarFileId().equals(c.getAvatar().fileId()));
+        if (!rename && !newAvatar) {
+            return toDto(c, me);
+        }
+        Update update = new Update().inc("lastSeq", (rename ? 1 : 0) + (newAvatar ? 1 : 0));
+        if (rename) {
+            update.set("name", name.isEmpty() ? null : name);
+        }
+        StoredFile avatar = newAvatar ? claimAvatar(me.getId(), c.getId(), body.avatarFileId()) : null;
+        if (newAvatar) {
+            update.set("avatar", avatar);
+        }
+        // Lấy bản cũ: biết seq vừa cấp và ảnh cần xóa
+        Conversation old = mongo.findAndModify(
+                Query.query(Criteria.where("id").is(c.getId()).and("status").ne(DISSOLVED).and("ownerId").is(me.getId())),
+                update, Conversation.class);
+        if (old == null) {
+            if (newAvatar) {
+                uploads.release(List.of(avatar.fileId()), "conv:" + c.getId());
+            }
+            requireOwnedGroup(conversationId, me);
+            throw notFound("Conversation not found");
+        }
+        Conversation updated = conversations.findById(c.getId()).orElseThrow();
+        long seq = old.getLastSeq();
+        List<Message> system = new ArrayList<>();
+        if (rename) {
+            system.add(insertSystem(updated, ++seq, "group.renamed", me.getId(), List.of(), Map.of("newName", name)));
+        }
+        if (newAvatar) {
+            system.add(insertSystem(updated, ++seq, "group.avatarChanged", me.getId(), List.of(), null));
+            if (old.getAvatar() != null && !old.getAvatar().fileId().equals(avatar.fileId())) {
+                uploads.discard(List.of(old.getAvatar()));
+            }
+        }
+        publishChange(updated, system);
+        return toDto(conversations.findById(c.getId()).orElseThrow(), me);
+    }
+
+    private StoredFile claimAvatar(String ownerId, String conversationId, String fileId) {
+        return uploads.claim(ownerId, List.of(fileId), UploadService.GROUP_AVATAR, "conv:" + conversationId).get(0);
+    }
+
+    // conversation.updated và các tin hệ thống cho thành viên hiện tại
+    private void publishChange(Conversation c, List<Message> system) {
+        Conversation fresh = conversations.findById(c.getId()).orElseThrow();
+        Map<String, User> users = usersById(memberIds(fresh));
+        publishConversation(fresh, users, memberIds(c), "conversation.updated");
+        system.forEach(m -> publishMessage(c, m, users));
     }
 
     public List<MemberDto> members(String username, String conversationId) {
@@ -311,14 +446,12 @@ public class ChatService {
         if (old != null) {
             return duplicate(old, c, me);
         }
-        if (body.type() != null && !"text".equals(body.type())) {
-            throw UserService.invalid("type", "only text messages are supported");
-        }
-        if (body.attachmentFileIds() != null && !body.attachmentFileIds().isEmpty()) {
-            throw UserService.invalid("attachmentFileIds", "attachments are not supported yet");
-        }
+        requireActive(c);
+        String type = body.type() == null ? "text" : body.type();
+        List<String> fileIds = body.attachmentFileIds() == null ? List.of() : body.attachmentFileIds();
+        checkAttachmentCount(type, fileIds);
         String content = body.content() == null ? "" : body.content().strip();
-        if (content.isEmpty() || content.length() > CONTENT_MAX) {
+        if ((content.isEmpty() && "text".equals(type)) || content.length() > CONTENT_MAX) {
             throw UserService.invalid("content", "content must be 1 to " + CONTENT_MAX + " characters");
         }
         if (body.replyToId() != null) {
@@ -335,14 +468,29 @@ public class ChatService {
         m.setConversationId(c.getId());
         m.setSenderId(me.getId());
         m.setClientMsgId(clientMsgId);
-        m.setContent(content);
+        m.setContent(content.isEmpty() ? null : content);
+        m.setType("text".equals(type) ? null : type);
+        // Gắn sau cùng, khi mọi kiểm tra khác đã qua; ref theo clientMsgId nên gửi lại không tự chặn mình
+        String ref = "msg:" + me.getId() + ":" + clientMsgId;
+        if (!fileIds.isEmpty()) {
+            List<StoredFile> files = uploads.claim(me.getId(), fileIds, UploadService.ATTACHMENT, ref);
+            if ("image".equals(type)
+                    && !files.stream().allMatch(f -> StorageService.INLINE_TYPES.contains(f.mimeType()))) {
+                uploads.release(fileIds, ref);
+                throw UserService.invalid("attachmentFileIds", "only images can be sent as an image message");
+            }
+            m.setAttachments(files);
+        }
         m.setReplyToId(body.replyToId());
         m.setCreatedAt(now());
         // Lọc theo thành viên: vừa bị xóa thì không gửi được. Danh sách người nhận lấy đúng lúc cấp seq.
         Conversation at = mongo.findAndModify(
-                Query.query(Criteria.where("id").is(c.getId()).and("participants.userId").is(me.getId())),
+                Query.query(Criteria.where("id").is(c.getId()).and("status").ne(DISSOLVED)
+                        .and("participants.userId").is(me.getId())),
                 new Update().inc("lastSeq", 1), FindAndModifyOptions.options().returnNew(true), Conversation.class);
         if (at == null) {
+            uploads.release(fileIds, ref);
+            requireActive(requireMember(conversationId, me));
             throw notMember();
         }
         m.setSeq(at.getLastSeq());
@@ -350,12 +498,16 @@ public class ChatService {
             messages.insert(m);
         } catch (DuplicateKeyException e) {
             // Hai lần gửi cùng clientMsgId chạy song song: seq vừa cấp bị bỏ trống
-            return duplicate(messages.findBySenderIdAndClientMsgId(me.getId(), clientMsgId).orElseThrow(() -> e), c, me);
+            Message winner = messages.findBySenderIdAndClientMsgId(me.getId(), clientMsgId).orElseThrow(() -> e);
+            Set<String> unused = new HashSet<>(fileIds);
+            winner.getAttachments().forEach(f -> unused.remove(f.fileId()));
+            uploads.release(unused, ref);
+            return duplicate(winner, c, me);
         }
 
         // Đúng một tin thắng điều kiện lastMessage == null, kể cả khi hai người cùng gửi tin đầu
         boolean first = updateLastMessage(c.getId(), new Conversation.LastMessage(m.getId(), m.getSeq(), me.getId(),
-                preview(content), m.getCreatedAt(), "text", false));
+                preview(previewSource(m)), m.getCreatedAt(), type, false));
         advance(c.getId(), me.getId(), "lastReadSeq", m.getSeq());
         advance(c.getId(), me.getId(), "lastDeliveredSeq", m.getSeq());
 
@@ -365,6 +517,7 @@ public class ChatService {
                     "conversation.created");
         }
         publishMessage(at, m, users);
+        push.messageSent(m.getId());
         return new SendResult(toDtos(List.of(m), at, me.getId()).get(0), true);
     }
 
@@ -381,15 +534,16 @@ public class ChatService {
         return first;
     }
 
-    // c.lastSeq là seq đã cấp cho tin hệ thống này
-    private Message insertSystem(Conversation c, String event, String actorId, List<String> targetIds) {
+    // seq đã được cấp cho tin hệ thống này
+    private Message insertSystem(Conversation c, long seq, String event, String actorId, List<String> targetIds,
+                                 Map<String, String> data) {
         Message m = new Message();
         m.setConversationId(c.getId());
-        m.setSeq(c.getLastSeq());
+        m.setSeq(seq);
         m.setSenderId(SYSTEM_SENDER);
         m.setClientMsgId(new ObjectId().toHexString());
         m.setType("system");
-        m.setSystem(new Message.SystemInfo(event, actorId, targetIds));
+        m.setSystem(new Message.SystemInfo(event, actorId, targetIds, data));
         m.setCreatedAt(now());
         messages.insert(m);
         updateLastMessage(c.getId(), new Conversation.LastMessage(m.getId(), m.getSeq(), null, null,
@@ -453,6 +607,7 @@ public class ChatService {
         User me = userService.requireCurrent(username);
         Visible v = requireVisible(messageId, me);
         Message m = v.message();
+        requireActive(v.conversation());
         if (!me.getId().equals(m.getSenderId())) {
             throw new ApiException(HttpStatus.FORBIDDEN, ErrorCode.NOT_SENDER, "Only the sender can recall a message");
         }
@@ -461,11 +616,15 @@ public class ChatService {
                 throw unprocessable(ErrorCode.RECALL_WINDOW_EXPIRED, "Recall is only allowed within 24 hours");
             }
             boolean changed = mongo.updateFirst(Query.query(Criteria.where("id").is(m.getId()).and("recalled").ne(true)),
-                    new Update().set("recalled", true).unset("content").unset("reactions"), Message.class)
+                    new Update().set("recalled", true).unset("content").unset("reactions").unset("attachments"),
+                    Message.class)
                     .getModifiedCount() > 0;
             mongo.updateFirst(Query.query(Criteria.where("id").is(m.getConversationId())
                             .and("lastMessage.messageId").is(m.getId())),
                     new Update().set("lastMessage.recalled", true).unset("lastMessage.text"), Conversation.class);
+            if (changed) {
+                uploads.discard(m.getAttachments());
+            }
             m = messages.findById(m.getId()).orElseThrow();
             if (changed) {
                 publishToViewers(v.conversation(), m.getSeq(), "message.recalled",
@@ -480,6 +639,7 @@ public class ChatService {
         User me = userService.requireCurrent(username);
         Visible v = requireVisible(messageId, me);
         Message m = v.message();
+        requireActive(v.conversation());
         if (type != null && !REACTIONS.contains(type)) {
             throw UserService.invalid("type", "unknown reaction type");
         }
@@ -567,13 +727,55 @@ public class ChatService {
 
     private Conversation requireOwnedGroup(String conversationId, User me) {
         Conversation c = requireMember(conversationId, me);
-        if (!c.isGroup()) {
-            throw UserService.invalid("conversationId", "only groups have managed members");
-        }
+        requireGroup(c);
         if (!me.getId().equals(c.getOwnerId())) {
             throw new ApiException(HttpStatus.FORBIDDEN, ErrorCode.FORBIDDEN, "Only the group owner can do this");
         }
+        requireActive(c);
         return c;
+    }
+
+    private static void requireGroup(Conversation c) {
+        if (!c.isGroup()) {
+            throw UserService.invalid("conversationId", "only groups have managed members");
+        }
+    }
+
+    private static void requireActive(Conversation c) {
+        if (c.isDissolved()) {
+            throw dissolved();
+        }
+    }
+
+    private static ApiException dissolved() {
+        return unprocessable(ErrorCode.CONVERSATION_DISSOLVED, "This group was dissolved");
+    }
+
+    private static String checkName(String raw) {
+        String name = raw.strip();
+        if (name.length() > NAME_MAX) {
+            throw UserService.invalid("name", "name must be at most " + NAME_MAX + " characters");
+        }
+        return name;
+    }
+
+    private static void checkAttachmentCount(String type, List<String> fileIds) {
+        int max = switch (type) {
+            case "text" -> 0;
+            case "file" -> 1;
+            case "image" -> IMAGES_MAX;
+            default -> throw UserService.invalid("type", "type must be text, image or file");
+        };
+        if (fileIds.size() > max || (max > 0 && fileIds.isEmpty())
+                || new HashSet<>(fileIds).size() != fileIds.size()) {
+            throw UserService.invalid("attachmentFileIds", "wrong number of attachments for this type");
+        }
+    }
+
+    // Chú thích, không có thì tên file đầu tiên
+    private static String previewSource(Message m) {
+        return m.getContent() != null || m.getAttachments().isEmpty()
+                ? m.getContent() : m.getAttachments().get(0).name();
     }
 
     private void requireFriends(String meId, Collection<String> ids) {
@@ -662,7 +864,7 @@ public class ChatService {
         return toDto(c, viewer.getId(), usersById(shownUserIds(c, viewer.getId()).toList()));
     }
 
-    private static ConversationDto toDto(Conversation c, String viewerId, Map<String, User> users) {
+    private ConversationDto toDto(Conversation c, String viewerId, Map<String, User> users) {
         Conversation.Participant mine = participant(c, viewerId);
         Conversation.LastMessage last = c.getLastMessage();
         // Tin trước khi vào nhóm không được lộ, kể cả qua bản xem trước
@@ -670,15 +872,21 @@ public class ChatService {
                 : new ConversationDto.MessagePreview(last.messageId(), last.seq(), summary(users, last.senderId()),
                 last.type() == null ? "text" : last.type(), Boolean.TRUE.equals(last.recalled()), last.createdAt(),
                 last.text());
-        String name = !c.isGroup() ? null : c.getName() != null ? c.getName()
-                : memberIds(c).stream().limit(3).map(id -> summary(users, id)).filter(Objects::nonNull)
-                .map(UserSummary::displayName).collect(Collectors.joining(", "));
+        String name = !c.isGroup() ? null : groupName(c, users);
         String role = !c.isGroup() ? null : viewerId.equals(c.getOwnerId()) ? "owner" : "member";
-        return new ConversationDto(c.getId(), c.isGroup() ? "group" : "direct", name, null,
+        return new ConversationDto(c.getId(), c.isGroup() ? "group" : "direct", name,
+                uploads.avatarUrl(c.getAvatar()),
                 c.isGroup() ? null : summary(users, peerId(c, viewerId)), c.getOwnerId(), c.getParticipants().size(),
                 preview, c.getLastSeq(),
                 new ConversationDto.Me(role, mine.lastReadSeq(), Math.max(0, c.getLastSeq() - mine.lastReadSeq()), null),
-                "active", c.getUpdatedAt());
+                c.isDissolved() ? DISSOLVED : "active", c.getUpdatedAt());
+    }
+
+    // Tên đặt, hoặc ghép tên ba thành viên đầu
+    static String groupName(Conversation c, Map<String, User> users) {
+        return c.getName() != null ? c.getName()
+                : memberIds(c).stream().limit(3).map(id -> summary(users, id)).filter(Objects::nonNull)
+                .map(UserSummary::displayName).collect(Collectors.joining(", "));
     }
 
     // Những người cần tải để dựng một Message
@@ -707,23 +915,27 @@ public class ChatService {
         return counts;
     }
 
-    private static MessageDto toDto(Message m, Message original, Conversation.Participant viewer,
+    private MessageDto toDto(Message m, Message original, Conversation.Participant viewer,
                                     Map<String, User> users) {
         MessageDto.SystemEvent system = !m.isSystem() ? null : new MessageDto.SystemEvent(m.getSystem().event(),
                 summary(users, m.getSystem().actorId()),
                 m.getSystem().targetIds().stream().map(id -> summary(users, id)).filter(Objects::nonNull).toList(),
-                Map.of());
+                Objects.requireNonNullElse(m.getSystem().data(), Map.of()));
         MessageDto.ReplyTo replyTo = null;
         if (original != null) {
             // Tin gốc gửi trước khi người xem vào nhóm: không lộ người gửi lẫn nội dung
             boolean hidden = original.getSeq() <= viewer.visibleAfter();
             replyTo = new MessageDto.ReplyTo(original.getId(), original.getSeq(),
                     hidden ? null : summary(users, original.getSenderId()),
-                    hidden || original.isRecalled() ? null : preview(original.getContent()), "text");
+                    hidden || original.isRecalled() ? null : preview(previewSource(original)),
+                    Objects.requireNonNullElse(original.getType(), "text"));
         }
+        // URL file chỉ tới người thấy được tin
+        List<AttachmentDto> attachments = m.getSeq() <= viewer.visibleAfter() ? List.of()
+                : m.getAttachments().stream().map(uploads::dto).toList();
         return new MessageDto(m.getId(), m.getConversationId(), m.getSeq(), m.isSystem() ? null : m.getClientMsgId(),
-                m.isSystem() ? null : summary(users, m.getSenderId()), m.isSystem() ? "system" : "text",
-                m.getContent(), List.of(), system, replyTo, reactionCounts(m),
+                m.isSystem() ? null : summary(users, m.getSenderId()),
+                Objects.requireNonNullElse(m.getType(), "text"), m.getContent(), attachments, system, replyTo, reactionCounts(m),
                 m.getReactions().get(viewer.userId()), m.isRecalled(), m.getCreatedAt());
     }
 

@@ -39,6 +39,24 @@ public class ConversationController {
         return chatService.createGroup(auth.getName(), body);
     }
 
+    @PatchMapping("/{id}")
+    public ConversationDto update(Authentication auth, @PathVariable String id, @RequestBody UpdateGroupBody body) {
+        return chatService.updateGroup(auth.getName(), id, body);
+    }
+
+    @DeleteMapping("/{id}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void dissolve(Authentication auth, @PathVariable String id) {
+        chatService.dissolve(auth.getName(), id);
+    }
+
+    @PostMapping("/{id}/leave")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void leave(Authentication auth, @PathVariable String id,
+                      @RequestBody(required = false) LeaveGroupBody body) {
+        chatService.leave(auth.getName(), id, body == null ? null : body.newOwnerId());
+    }
+
     @PostMapping("/{id}/members")
     public ConversationDto addMembers(Authentication auth, @PathVariable String id, @RequestBody AddMembersBody body) {
         return chatService.addMembers(auth.getName(), id, body.userIds());

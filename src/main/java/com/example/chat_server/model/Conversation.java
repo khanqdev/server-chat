@@ -33,6 +33,9 @@ public class Conversation {
     private String type;
     private String name;
     private String ownerId;
+    private StoredFile avatar;
+    // null = "active"
+    private String status;
     private List<Participant> participants;
     private long lastSeq;
     // null cho tới khi có tin đầu tiên
@@ -51,6 +54,9 @@ public class Conversation {
     public void setName(String name) { this.name = name; }
     public String getOwnerId() { return ownerId; }
     public void setOwnerId(String ownerId) { this.ownerId = ownerId; }
+    public StoredFile getAvatar() { return avatar; }
+    public void setAvatar(StoredFile avatar) { this.avatar = avatar; }
+    public boolean isDissolved() { return "dissolved".equals(status); }
     public List<Participant> getParticipants() { return participants; }
     public void setParticipants(List<Participant> participants) { this.participants = participants; }
     public long getLastSeq() { return lastSeq; }

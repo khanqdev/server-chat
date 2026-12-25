@@ -6,7 +6,7 @@ import java.util.Map;
 
 // Contract mục 1: Message; replyTo và myReaction theo từng người xem
 public record MessageDto(String id, String conversationId, long seq, String clientMsgId, UserSummary sender,
-                         String type, String content, List<Object> attachments, SystemEvent system, ReplyTo replyTo,
+                         String type, String content, List<AttachmentDto> attachments, SystemEvent system, ReplyTo replyTo,
                          Map<String, Integer> reactions, String myReaction, boolean recalled, Instant createdAt) {
 
     public record SystemEvent(String event, UserSummary actor, List<UserSummary> targets, Map<String, String> data) {}
