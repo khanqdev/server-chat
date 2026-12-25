@@ -6,6 +6,7 @@ import com.example.chat_server.exception.ApiException;
 import com.example.chat_server.exception.ErrorCode;
 import com.example.chat_server.model.RefreshToken;
 import com.example.chat_server.model.User;
+import com.example.chat_server.repository.PushSubscriptionRepository;
 import com.example.chat_server.repository.RefreshTokenRepository;
 import com.example.chat_server.repository.UserRepository;
 import com.example.chat_server.security.JwtTokenProvider;
@@ -45,17 +46,20 @@ public class TokenService {
     private final RefreshTokenRepository refreshTokenRepository;
     private final UserRepository userRepository;
     private final MongoTemplate mongoTemplate;
+    private final PushSubscriptionRepository pushSubscriptions;
     private final long refreshExpirationMs;
 
     public TokenService(JwtTokenProvider jwtTokenProvider,
                         RefreshTokenRepository refreshTokenRepository,
                         UserRepository userRepository,
                         MongoTemplate mongoTemplate,
+                        PushSubscriptionRepository pushSubscriptions,
                         @Value("${app.jwt.refresh-expiration-ms}") long refreshExpirationMs) {
         this.jwtTokenProvider = jwtTokenProvider;
         this.refreshTokenRepository = refreshTokenRepository;
         this.userRepository = userRepository;
         this.mongoTemplate = mongoTemplate;
+        this.pushSubscriptions = pushSubscriptions;
         this.refreshExpirationMs = refreshExpirationMs;
     }
 
@@ -102,7 +106,7 @@ public class TokenService {
                     .ifPresent(token -> {
                         // An already rotated token came back: assume it was stolen and end every session
                         log.warn("Refresh token reuse detected for user {}", token.getUserId());
-                        refreshTokenRepository.deleteByUserId(token.getUserId());
+                        revokeAll(token.getUserId());
                         throw new ApiException(HttpStatus.UNAUTHORIZED, ErrorCode.TOKEN_REUSED,
                                 "Refresh token was already used; all sessions have been signed out");
                     });
@@ -121,6 +125,8 @@ public class TokenService {
 
     public void revokeAll(String userId) {
         refreshTokenRepository.deleteByUserId(userId);
+        // Phiên bị thu hồi (đổi mật khẩu, token bị đánh cắp) thì cũng không được nhận xem trước tin qua push
+        pushSubscriptions.deleteByUserId(userId);
     }
 
     public Duration refreshTokenLifetime() {

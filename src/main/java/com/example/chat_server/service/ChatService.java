@@ -71,6 +71,7 @@ public class ChatService {
     private final MongoTemplate mongo;
     private final RealtimeEventPublisher publisher;
     private final UploadService uploads;
+    private final PushService push;
     private final boolean rateLimitEnabled;
     // Trong bộ nhớ của một instance; hết 1 phút không gửi thì quên (dài hơn thời gian chặn 30 giây)
     private final Cache<String, SendWindow> sendWindows = Caffeine.newBuilder()
@@ -78,7 +79,7 @@ public class ChatService {
 
     public ChatService(UserService userService, BlockService blockService, UserRepository userRepository,
                        ConversationRepository conversations, MessageRepository messages, MongoTemplate mongo,
-                       FriendshipRepository friendships, RealtimeEventPublisher publisher, UploadService uploads,
+                       FriendshipRepository friendships, RealtimeEventPublisher publisher, UploadService uploads, PushService push,
                        @Value("${app.rate-limit.enabled:true}") boolean rateLimitEnabled) {
         this.userService = userService;
         this.blockService = blockService;
@@ -89,6 +90,7 @@ public class ChatService {
         this.mongo = mongo;
         this.publisher = publisher;
         this.uploads = uploads;
+        this.push = push;
         this.rateLimitEnabled = rateLimitEnabled;
     }
 
@@ -503,6 +505,7 @@ public class ChatService {
                     "conversation.created");
         }
         publishMessage(at, m, users);
+        push.messageSent(m.getId());
         return new SendResult(toDtos(List.of(m), at, me.getId()).get(0), true);
     }
 
@@ -857,9 +860,7 @@ public class ChatService {
                 : new ConversationDto.MessagePreview(last.messageId(), last.seq(), summary(users, last.senderId()),
                 last.type() == null ? "text" : last.type(), Boolean.TRUE.equals(last.recalled()), last.createdAt(),
                 last.text());
-        String name = !c.isGroup() ? null : c.getName() != null ? c.getName()
-                : memberIds(c).stream().limit(3).map(id -> summary(users, id)).filter(Objects::nonNull)
-                .map(UserSummary::displayName).collect(Collectors.joining(", "));
+        String name = !c.isGroup() ? null : groupName(c, users);
         String role = !c.isGroup() ? null : viewerId.equals(c.getOwnerId()) ? "owner" : "member";
         return new ConversationDto(c.getId(), c.isGroup() ? "group" : "direct", name,
                 uploads.avatarUrl(c.getAvatar()),
@@ -867,6 +868,13 @@ public class ChatService {
                 preview, c.getLastSeq(),
                 new ConversationDto.Me(role, mine.lastReadSeq(), Math.max(0, c.getLastSeq() - mine.lastReadSeq()), null),
                 c.isDissolved() ? DISSOLVED : "active", c.getUpdatedAt());
+    }
+
+    // Tên đặt, hoặc ghép tên ba thành viên đầu
+    static String groupName(Conversation c, Map<String, User> users) {
+        return c.getName() != null ? c.getName()
+                : memberIds(c).stream().limit(3).map(id -> summary(users, id)).filter(Objects::nonNull)
+                .map(UserSummary::displayName).collect(Collectors.joining(", "));
     }
 
     // Những người cần tải để dựng một Message

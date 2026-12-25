@@ -131,6 +131,12 @@
 			<groupId>software.amazon.awssdk</groupId>
 			<artifactId>url-connection-client</artifactId>
 		</dependency>
+		<!-- Web push: mã hóa RFC 8291 và VAPID (RFC 8292), không kéo thêm thư viện; HTTP do JDK gửi -->
+		<dependency>
+			<groupId>com.zerodeplibs</groupId>
+			<artifactId>zerodep-web-push-java</artifactId>
+			<version>2.1.5</version>
+		</dependency>
 		<dependency>
 			<groupId>io.jsonwebtoken</groupId>
 			<artifactId>jjwt-api</artifactId>
