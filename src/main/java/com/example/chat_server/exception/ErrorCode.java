@@ -24,6 +24,9 @@ public final class ErrorCode {
     public static final String FRIEND_REQUEST_LIMIT = "FRIEND_REQUEST_LIMIT";
     public static final String USER_BLOCKED = "USER_BLOCKED";
     public static final String UPLOAD_NOT_FOUND = "UPLOAD_NOT_FOUND";
+    public static final String GROUP_TOO_SMALL = "GROUP_TOO_SMALL";
+    public static final String GROUP_FULL = "GROUP_FULL";
+    public static final String NOT_FRIENDS = "NOT_FRIENDS";
     public static final String INTERNAL_ERROR = "INTERNAL_ERROR";
 
     private ErrorCode() {}

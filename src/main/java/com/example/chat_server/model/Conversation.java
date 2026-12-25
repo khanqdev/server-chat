@@ -8,19 +8,31 @@ import org.springframework.data.mongodb.core.mapping.Document;
 import java.time.Instant;
 import java.util.List;
 
-// Hội thoại 1-1; pairKey unique nên mỗi cặp chỉ có một
+// type null = chat 1-1 (tài liệu S5). pairKey unique: mỗi cặp một chat; nhóm dùng khóa giả "group:<id>"
 @Document(collection = "conversations")
 @CompoundIndex(name = "participant_updated", def = "{'participants.userId': 1, 'updatedAt': -1}")
 public class Conversation {
 
-    public record Participant(String userId, long lastReadSeq, long lastDeliveredSeq) {}
+    // joinedSeq/joinedAt null = có từ đầu (tài liệu S5 không có hai trường này)
+    public record Participant(String userId, long lastReadSeq, long lastDeliveredSeq, Long joinedSeq,
+                              Instant joinedAt) {
+        // Chỉ được thấy tin có seq > giá trị này
+        public long visibleAfter() {
+            return joinedSeq == null ? 0 : joinedSeq;
+        }
+    }
 
-    public record LastMessage(String messageId, long seq, String senderId, String text, Instant createdAt) {}
+    // type null = "text"; senderId null = tin hệ thống
+    public record LastMessage(String messageId, long seq, String senderId, String text, Instant createdAt,
+                              String type, Boolean recalled) {}
 
     @Id
     private String id;
     @Indexed(unique = true)
     private String pairKey;
+    private String type;
+    private String name;
+    private String ownerId;
     private List<Participant> participants;
     private long lastSeq;
     // null cho tới khi có tin đầu tiên
@@ -32,6 +44,13 @@ public class Conversation {
     public void setId(String id) { this.id = id; }
     public String getPairKey() { return pairKey; }
     public void setPairKey(String pairKey) { this.pairKey = pairKey; }
+    public String getType() { return type; }
+    public void setType(String type) { this.type = type; }
+    public boolean isGroup() { return "group".equals(type); }
+    public String getName() { return name; }
+    public void setName(String name) { this.name = name; }
+    public String getOwnerId() { return ownerId; }
+    public void setOwnerId(String ownerId) { this.ownerId = ownerId; }
     public List<Participant> getParticipants() { return participants; }
     public void setParticipants(List<Participant> participants) { this.participants = participants; }
     public long getLastSeq() { return lastSeq; }

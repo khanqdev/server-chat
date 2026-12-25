@@ -7,16 +7,20 @@ import com.example.chat_server.model.Conversation;
 import com.example.chat_server.model.Message;
 import com.example.chat_server.model.User;
 import com.example.chat_server.repository.ConversationRepository;
+import com.example.chat_server.repository.FriendshipRepository;
 import com.example.chat_server.repository.MessageRepository;
 import com.example.chat_server.repository.UserRepository;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.domain.Sort;
 import org.springframework.data.mongodb.core.FindAndModifyOptions;
 import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.aggregation.Aggregation;
+import org.springframework.data.mongodb.core.aggregation.AggregationUpdate;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.data.mongodb.core.query.Update;
@@ -29,13 +33,19 @@ import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
-// Chat 1-1 (M3-01, 02, 03, 11, 12). Người gọi luôn là username trong token.
+// Chat 1-1 và nhóm (M3, M4-01..03). Người gọi luôn là username trong token.
 @Service
 public class ChatService {
 
     static final int CONTENT_MAX = 5000;
     private static final int PREVIEW_MAX = 100;
+    private static final int GROUP_MAX = 100;
+    private static final int NAME_MAX = 100;
+    // senderId giả của tin hệ thống, để không đụng index unique (senderId, clientMsgId)
+    private static final String SYSTEM_SENDER = "system";
     private static final int SEND_LIMIT = 20;
     private static final long SEND_WINDOW_MS = 10_000;
     private static final long SEND_BLOCK_MS = 30_000;
@@ -52,6 +62,7 @@ public class ChatService {
     private final UserRepository userRepository;
     private final ConversationRepository conversations;
     private final MessageRepository messages;
+    private final FriendshipRepository friendships;
     private final MongoTemplate mongo;
     private final RealtimeEventPublisher publisher;
     private final boolean rateLimitEnabled;
@@ -61,13 +72,14 @@ public class ChatService {
 
     public ChatService(UserService userService, BlockService blockService, UserRepository userRepository,
                        ConversationRepository conversations, MessageRepository messages, MongoTemplate mongo,
-                       RealtimeEventPublisher publisher,
+                       FriendshipRepository friendships, RealtimeEventPublisher publisher,
                        @Value("${app.rate-limit.enabled:true}") boolean rateLimitEnabled) {
         this.userService = userService;
         this.blockService = blockService;
         this.userRepository = userRepository;
         this.conversations = conversations;
         this.messages = messages;
+        this.friendships = friendships;
         this.mongo = mongo;
         this.publisher = publisher;
         this.rateLimitEnabled = rateLimitEnabled;
@@ -82,28 +94,27 @@ public class ChatService {
         String pairKey = PairKey.of(me.getId(), peer.getId());
         Conversation existing = conversations.findByPairKey(pairKey).orElse(null);
         if (existing != null) {
-            return new DirectResult(toDto(existing, me, peer), false);
+            return new DirectResult(toDto(existing, me), false);
         }
         checkMayMessage(me.getId(), peer.getId());
         Conversation c = new Conversation();
         c.setPairKey(pairKey);
-        c.setParticipants(List.of(new Conversation.Participant(me.getId(), 0, 0),
-                new Conversation.Participant(peer.getId(), 0, 0)));
         c.setCreatedAt(now());
+        c.setParticipants(List.of(new Conversation.Participant(me.getId(), 0, 0, 0L, c.getCreatedAt()),
+                new Conversation.Participant(peer.getId(), 0, 0, 0L, c.getCreatedAt())));
         c.setUpdatedAt(c.getCreatedAt());
         try {
             conversations.insert(c);
         } catch (DuplicateKeyException e) {
             // Người kia vừa tạo cùng lúc
-            return new DirectResult(toDto(conversations.findByPairKey(pairKey).orElseThrow(), me, peer), false);
+            return new DirectResult(toDto(conversations.findByPairKey(pairKey).orElseThrow(), me), false);
         }
-        return new DirectResult(toDto(c, me, peer), true);
+        return new DirectResult(toDto(c, me), true);
     }
 
     public ConversationDto get(String username, String conversationId) {
         User me = userService.requireCurrent(username);
-        Conversation c = requireMember(conversationId, me);
-        return toDto(c, me, userRepository.findById(peerId(c, me.getId())).orElse(null));
+        return toDto(requireMember(conversationId, me), me);
     }
 
     // Mới cập nhật trước; hội thoại chưa có tin nào không được liệt kê
@@ -138,21 +149,124 @@ public class ChatService {
                 .with(Sort.by(Sort.Direction.DESC, "updatedAt", "id")).limit(size + 1), Conversation.class);
         boolean more = rows.size() > size;
         List<Conversation> page = more ? rows.subList(0, size) : rows;
-        Map<String, User> peers = new HashMap<>();
-        userRepository.findAllById(page.stream().map(c -> peerId(c, me.getId())).toList())
-                .forEach(u -> peers.put(u.getId(), u));
-        List<ConversationDto> items = page.stream()
-                .map(c -> toDto(c, me, peers.get(peerId(c, me.getId())))).toList();
+        Map<String, User> users = usersById(page.stream().flatMap(c -> shownUserIds(c, me.getId())).toList());
+        List<ConversationDto> items = page.stream().map(c -> toDto(c, me.getId(), users)).toList();
         Conversation last = page.isEmpty() ? null : page.get(page.size() - 1);
         String next = more ? new PageCursor(String.valueOf(last.getUpdatedAt().toEpochMilli()), last.getId()).encode() : null;
         return new PageResponse<>(items, next);
     }
 
+    public ConversationDto createGroup(String username, CreateGroupBody body) {
+        User me = userService.requireCurrent(username);
+        String name = body.name() == null ? "" : body.name().strip();
+        if (name.length() > NAME_MAX) {
+            throw UserService.invalid("name", "name must be at most " + NAME_MAX + " characters");
+        }
+        Set<String> memberIds = idSet(body.memberIds(), "memberIds");
+        memberIds.remove(me.getId());
+        if (memberIds.size() < 2) {
+            throw unprocessable(ErrorCode.GROUP_TOO_SMALL, "A group needs at least 3 people");
+        }
+        if (memberIds.size() > GROUP_MAX - 1) {
+            throw groupFull();
+        }
+        requireFriends(me.getId(), memberIds);
+
+        Conversation c = new Conversation();
+        c.setType("group");
+        c.setPairKey("group:" + new ObjectId());
+        c.setName(name.isEmpty() ? null : name);
+        c.setOwnerId(me.getId());
+        c.setCreatedAt(now());
+        c.setUpdatedAt(c.getCreatedAt());
+        c.setLastSeq(1);
+        List<String> all = new ArrayList<>(List.of(me.getId()));
+        all.addAll(memberIds);
+        c.setParticipants(all.stream()
+                .map(id -> new Conversation.Participant(id, 0, 0, 0L, c.getCreatedAt())).toList());
+        conversations.insert(c);
+        Message system = insertSystem(c, "group.created", me.getId(), List.copyOf(memberIds));
+
+        Conversation fresh = conversations.findById(c.getId()).orElseThrow();
+        Map<String, User> users = usersById(all);
+        publishConversation(fresh, users, all, "conversation.created");
+        publishMessage(fresh, system, users);
+        return toDto(fresh, me);
+    }
+
+    public ConversationDto addMembers(String username, String conversationId, List<String> userIds) {
+        User me = userService.requireCurrent(username);
+        Set<String> requested = idSet(userIds, "userIds");
+        if (requested.isEmpty()) {
+            throw UserService.invalid("userIds", "userIds must not be empty");
+        }
+        while (true) {
+            Conversation c = requireOwnedGroup(conversationId, me);
+            List<String> added = requested.stream()
+                    .filter(id -> c.getParticipants().stream().noneMatch(p -> p.userId().equals(id))).toList();
+            if (added.isEmpty()) {
+                return toDto(c, me);
+            }
+            if (c.getParticipants().size() + added.size() > GROUP_MAX) {
+                throw groupFull();
+            }
+            requireFriends(me.getId(), added);
+            // Một thao tác: kiểm tra trần 100, thêm người với joinedSeq = lastSeq hiện tại, cấp seq cho tin hệ thống
+            Date joinedAt = Date.from(now());
+            List<Document> participants = added.stream().map(id -> new Document("userId", id)
+                    .append("lastReadSeq", "$lastSeq").append("lastDeliveredSeq", "$lastSeq")
+                    .append("joinedSeq", "$lastSeq").append("joinedAt", joinedAt)).toList();
+            Document set = new Document("participants",
+                    new Document("$concatArrays", List.of("$participants", participants)))
+                    .append("lastSeq", new Document("$add", List.of("$lastSeq", 1L)));
+            Conversation updated = mongo.findAndModify(Query.query(Criteria.where("id").is(c.getId())
+                            .and("participants.userId").nin(added)
+                            .and("participants." + (GROUP_MAX - added.size())).exists(false)),
+                    AggregationUpdate.from(List.of(Aggregation.stage(new Document("$set", set)))),
+                    FindAndModifyOptions.options().returnNew(true), Conversation.class);
+            if (updated == null) {
+                continue; // có người thêm cùng lúc: đọc lại rồi xét tiếp
+            }
+            Message system = insertSystem(updated, "member.added", me.getId(), added);
+            Conversation fresh = conversations.findById(c.getId()).orElseThrow();
+            Map<String, User> users = usersById(memberIds(fresh));
+            publishConversation(fresh, users, added, "conversation.created");
+            publishConversation(fresh, users, memberIds(updated).stream().filter(id -> !added.contains(id)).toList(),
+                    "conversation.updated");
+            publishMessage(updated, system, users);
+            return toDto(fresh, me);
+        }
+    }
+
+    public void removeMember(String username, String conversationId, String userId) {
+        User me = userService.requireCurrent(username);
+        Conversation c = requireOwnedGroup(conversationId, me);
+        if (me.getId().equals(userId)) {
+            throw UserService.invalid("userId", "the owner cannot be removed");
+        }
+        Conversation updated = mongo.findAndModify(
+                Query.query(Criteria.where("id").is(c.getId()).and("participants.userId").is(userId)),
+                new Update().pull("participants", new Document("userId", userId)).inc("lastSeq", 1),
+                FindAndModifyOptions.options().returnNew(true), Conversation.class);
+        if (updated == null) {
+            return; // không phải thành viên
+        }
+        Message system = insertSystem(updated, "member.removed", me.getId(), List.of(userId));
+        Conversation fresh = conversations.findById(c.getId()).orElseThrow();
+        Map<String, User> users = usersById(memberIds(fresh));
+        userRepository.findById(userId).ifPresent(removed -> publisher.publishToUser(removed, "conversation.removed",
+                Map.of("conversationId", c.getId(), "reason", "removed")));
+        publishConversation(fresh, users, memberIds(updated), "conversation.updated");
+        publishMessage(updated, system, users);
+    }
+
     public List<MemberDto> members(String username, String conversationId) {
         Conversation c = requireMember(conversationId, userService.requireCurrent(username));
-        return c.getParticipants().stream().map(p -> new MemberDto(
-                userRepository.findById(p.userId()).map(UserSummary::of).orElse(null),
-                "member", c.getCreatedAt(), p.lastReadSeq(), p.lastDeliveredSeq())).toList();
+        Map<String, User> users = usersById(memberIds(c));
+        return c.getParticipants().stream().map(p -> new MemberDto(summary(users, p.userId()),
+                p.userId().equals(c.getOwnerId()) ? "owner" : "member",
+                p.joinedAt() == null ? c.getCreatedAt() : p.joinedAt(),
+                p.lastReadSeq(), p.lastDeliveredSeq())).toList();
     }
 
     // afterSeq: bù tin bị lỡ; ngược lại lấy các tin mới nhất (trước beforeSeq nếu có)
@@ -160,16 +274,17 @@ public class ChatService {
         if (beforeSeq != null && afterSeq != null) {
             throw UserService.invalid("afterSeq", "use either beforeSeq or afterSeq");
         }
-        Conversation c = requireMember(conversationId, userService.requireCurrent(username));
+        User me = userService.requireCurrent(username);
+        Conversation c = requireMember(conversationId, me);
         boolean forward = afterSeq != null;
         int size = limit == null || limit < 1 ? (forward ? 100 : 30) : Math.min(limit, 100);
-        Criteria criteria = Criteria.where("conversationId").is(c.getId());
-        if (forward) {
-            criteria.and("seq").gt(afterSeq);
-        } else if (beforeSeq != null) {
-            criteria.and("seq").lt(beforeSeq);
+        long joined = participant(c, me.getId()).visibleAfter();
+        Criteria seq = Criteria.where("conversationId").is(c.getId())
+                .and("seq").gt(forward ? Math.max(joined, afterSeq) : joined);
+        if (beforeSeq != null) {
+            seq.lt(beforeSeq);
         }
-        List<Message> rows = new ArrayList<>(mongo.find(Query.query(criteria)
+        List<Message> rows = new ArrayList<>(mongo.find(Query.query(seq)
                 .with(Sort.by(forward ? Sort.Direction.ASC : Sort.Direction.DESC, "seq"))
                 .limit(size + 1), Message.class));
         boolean more = rows.size() > size;
@@ -179,10 +294,8 @@ public class ChatService {
         if (!forward) {
             Collections.reverse(rows);
         }
-        Map<String, UserSummary> senders = new HashMap<>();
-        userRepository.findAllById(c.getParticipants().stream().map(Conversation.Participant::userId).toList())
-                .forEach(u -> senders.put(u.getId(), UserSummary.of(u)));
-        return new MessageHistory(rows.stream().map(m -> MessageDto.of(m, senders.get(m.getSenderId()))).toList(), more);
+        Map<String, User> users = usersById(rows.stream().flatMap(ChatService::userIdsOf).toList());
+        return new MessageHistory(rows.stream().map(m -> toDto(m, users)).toList(), more);
     }
 
     public SendResult send(String username, String conversationId, SendMessageBody body) {
@@ -210,19 +323,27 @@ public class ChatService {
         if (content.isEmpty() || content.length() > CONTENT_MAX) {
             throw UserService.invalid("content", "content must be 1 to " + CONTENT_MAX + " characters");
         }
-        User peer = userRepository.findById(peerId(c, me.getId())).orElseThrow(() -> notFound("User not found"));
-        checkMayMessage(me.getId(), peer.getId());
+        User peer = null;
+        if (!c.isGroup()) {
+            peer = userRepository.findById(peerId(c, me.getId())).orElseThrow(() -> notFound("User not found"));
+            checkMayMessage(me.getId(), peer.getId());
+        }
         checkSendLimit(me.getId());
 
-        Query byId = Query.query(Criteria.where("id").is(c.getId()));
         Message m = new Message();
         m.setConversationId(c.getId());
         m.setSenderId(me.getId());
         m.setClientMsgId(clientMsgId);
         m.setContent(content);
         m.setCreatedAt(now());
-        m.setSeq(mongo.findAndModify(byId, new Update().inc("lastSeq", 1),
-                FindAndModifyOptions.options().returnNew(true), Conversation.class).getLastSeq());
+        // Lọc theo thành viên: vừa bị xóa thì không gửi được. Danh sách người nhận lấy đúng lúc cấp seq.
+        Conversation at = mongo.findAndModify(
+                Query.query(Criteria.where("id").is(c.getId()).and("participants.userId").is(me.getId())),
+                new Update().inc("lastSeq", 1), FindAndModifyOptions.options().returnNew(true), Conversation.class);
+        if (at == null) {
+            throw notMember();
+        }
+        m.setSeq(at.getLastSeq());
         try {
             messages.insert(m);
         } catch (DuplicateKeyException e) {
@@ -230,30 +351,74 @@ public class ChatService {
             return duplicate(messages.findBySenderIdAndClientMsgId(me.getId(), clientMsgId).orElseThrow(() -> e), c, me);
         }
 
-        // shortcut: không dùng transaction, crash giữa chừng để lại tin chưa có trong lastMessage cho tới tin kế
-        Update preview = new Update()
-                .set("lastMessage", new Conversation.LastMessage(m.getId(), m.getSeq(), me.getId(),
-                        preview(content), m.getCreatedAt()))
-                .max("updatedAt", m.getCreatedAt());
         // Đúng một tin thắng điều kiện lastMessage == null, kể cả khi hai người cùng gửi tin đầu
-        boolean first = mongo.updateFirst(Query.query(Criteria.where("id").is(c.getId()).and("lastMessage").is(null)),
-                preview, Conversation.class).getModifiedCount() > 0;
-        if (!first) {
-            mongo.updateFirst(Query.query(Criteria.where("id").is(c.getId()).and("lastMessage.seq").lt(m.getSeq())),
-                    preview, Conversation.class);
-        }
+        boolean first = updateLastMessage(c.getId(), new Conversation.LastMessage(m.getId(), m.getSeq(), me.getId(),
+                preview(content), m.getCreatedAt(), "text", false));
         advance(c.getId(), me.getId(), "lastReadSeq", m.getSeq());
         advance(c.getId(), me.getId(), "lastDeliveredSeq", m.getSeq());
 
-        MessageDto dto = MessageDto.of(m, UserSummary.of(me));
-        if (first) {
-            Conversation fresh = conversations.findById(c.getId()).orElseThrow();
-            publisher.publishToUser(me, "conversation.created", toDto(fresh, me, peer));
-            publisher.publishToUser(peer, "conversation.created", toDto(fresh, peer, me));
+        Map<String, User> users = usersById(memberIds(at));
+        if (first && peer != null) {
+            publishConversation(conversations.findById(c.getId()).orElseThrow(), users, memberIds(at),
+                    "conversation.created");
         }
-        publisher.publishToUser(me, "message.new", dto);
-        publisher.publishToUser(peer, "message.new", dto);
-        return new SendResult(dto, true);
+        publishMessage(at, m, users);
+        return new SendResult(toDto(m, users), true);
+    }
+
+    // true nếu đây là tin đầu tiên của hội thoại
+    private boolean updateLastMessage(String conversationId, Conversation.LastMessage last) {
+        // shortcut: không dùng transaction, crash giữa chừng để lại tin chưa có trong lastMessage cho tới tin kế
+        Update update = new Update().set("lastMessage", last).max("updatedAt", last.createdAt());
+        boolean first = mongo.updateFirst(Query.query(Criteria.where("id").is(conversationId).and("lastMessage").is(null)),
+                update, Conversation.class).getModifiedCount() > 0;
+        if (!first) {
+            mongo.updateFirst(Query.query(Criteria.where("id").is(conversationId).and("lastMessage.seq").lt(last.seq())),
+                    update, Conversation.class);
+        }
+        return first;
+    }
+
+    // c.lastSeq là seq đã cấp cho tin hệ thống này
+    private Message insertSystem(Conversation c, String event, String actorId, List<String> targetIds) {
+        Message m = new Message();
+        m.setConversationId(c.getId());
+        m.setSeq(c.getLastSeq());
+        m.setSenderId(SYSTEM_SENDER);
+        m.setClientMsgId(new ObjectId().toHexString());
+        m.setType("system");
+        m.setSystem(new Message.SystemInfo(event, actorId, targetIds));
+        m.setCreatedAt(now());
+        messages.insert(m);
+        updateLastMessage(c.getId(), new Conversation.LastMessage(m.getId(), m.getSeq(), null, null,
+                m.getCreatedAt(), "system", false));
+        advance(c.getId(), actorId, "lastReadSeq", m.getSeq());
+        advance(c.getId(), actorId, "lastDeliveredSeq", m.getSeq());
+        return m;
+    }
+
+    private void publishConversation(Conversation c, Map<String, User> users, Collection<String> recipients, String type) {
+        Map<String, User> shown = new HashMap<>(users);
+        shown.putAll(usersById(c.getLastMessage() == null || c.getLastMessage().senderId() == null
+                ? List.of() : List.of(c.getLastMessage().senderId())));
+        for (String id : recipients) {
+            User u = users.get(id);
+            if (u != null && c.getParticipants().stream().anyMatch(p -> p.userId().equals(id))) {
+                publisher.publishToUser(u, type, toDto(c, id, shown));
+            }
+        }
+    }
+
+    // Chỉ tới thành viên thấy được tin; dựng DTO riêng cho từng người xem
+    private void publishMessage(Conversation c, Message m, Map<String, User> members) {
+        Map<String, User> users = new HashMap<>(members);
+        users.putAll(usersById(userIdsOf(m).filter(id -> !members.containsKey(id)).toList()));
+        for (Conversation.Participant p : c.getParticipants()) {
+            User u = members.get(p.userId());
+            if (u != null && p.visibleAfter() < m.getSeq()) {
+                publisher.publishToUser(u, "message.new", toDto(m, users));
+            }
+        }
     }
 
     public void delivered(String username, String conversationId, Long seq) {
@@ -272,15 +437,13 @@ public class ChatService {
         User me = userService.requireCurrent(username);
         Conversation c = requireMember(conversationId, me);
         long capped = Math.min(seq, c.getLastSeq());
-        List<User> both = new ArrayList<>();
-        userRepository.findAllById(c.getParticipants().stream().map(Conversation.Participant::userId).toList())
-                .forEach(both::add);
+        Collection<User> members = usersById(memberIds(c)).values();
         Map<String, Object> data = Map.of("conversationId", c.getId(), "userId", me.getId(), "seq", capped);
         if (advance(c.getId(), me.getId(), "lastDeliveredSeq", capped)) {
-            both.forEach(u -> publisher.publishToUser(u, "delivery.updated", data));
+            members.forEach(u -> publisher.publishToUser(u, "delivery.updated", data));
         }
         if (read && advance(c.getId(), me.getId(), "lastReadSeq", capped)) {
-            both.forEach(u -> publisher.publishToUser(u, "read.updated", data));
+            members.forEach(u -> publisher.publishToUser(u, "read.updated", data));
         }
     }
 
@@ -308,16 +471,40 @@ public class ChatService {
             throw notFound("Conversation not found");
         }
         if (c.getParticipants().stream().noneMatch(p -> p.userId().equals(me.getId()))) {
-            throw new ApiException(HttpStatus.FORBIDDEN, ErrorCode.NOT_MEMBER, "Not a member of this conversation");
+            throw notMember();
         }
         return c;
+    }
+
+    private Conversation requireOwnedGroup(String conversationId, User me) {
+        Conversation c = requireMember(conversationId, me);
+        if (!c.isGroup()) {
+            throw UserService.invalid("conversationId", "only groups have managed members");
+        }
+        if (!me.getId().equals(c.getOwnerId())) {
+            throw new ApiException(HttpStatus.FORBIDDEN, ErrorCode.FORBIDDEN, "Only the group owner can do this");
+        }
+        return c;
+    }
+
+    private void requireFriends(String meId, Collection<String> ids) {
+        if (!ids.stream().allMatch(id -> friendships.existsByPairKey(PairKey.of(meId, id)))) {
+            throw unprocessable(ErrorCode.NOT_FRIENDS, "Only friends can be added to a group");
+        }
+    }
+
+    private static Set<String> idSet(List<String> ids, String field) {
+        if (ids == null || ids.stream().anyMatch(Objects::isNull)) {
+            throw UserService.invalid(field, field + " must be a list of user ids");
+        }
+        return new LinkedHashSet<>(ids);
     }
 
     private SendResult duplicate(Message old, Conversation c, User me) {
         if (!old.getConversationId().equals(c.getId())) {
             throw UserService.invalid("clientMsgId", "clientMsgId was used in another conversation");
         }
-        return new SendResult(MessageDto.of(old, UserSummary.of(me)), false);
+        return new SendResult(toDto(old, usersById(userIdsOf(old).toList())), false);
     }
 
     private void checkSendLimit(String meId) {
@@ -353,18 +540,74 @@ public class ChatService {
         }
     }
 
-    private ConversationDto toDto(Conversation c, User me, User peer) {
-        Conversation.Participant mine = c.getParticipants().stream()
-                .filter(p -> p.userId().equals(me.getId())).findFirst().orElseThrow();
-        UserSummary peerSummary = peer == null ? null : UserSummary.of(peer);
+    private Map<String, User> usersById(Collection<String> ids) {
+        Map<String, User> users = new HashMap<>();
+        if (!ids.isEmpty()) {
+            userRepository.findAllById(new HashSet<>(ids)).forEach(u -> users.put(u.getId(), u));
+        }
+        return users;
+    }
+
+    private static UserSummary summary(Map<String, User> users, String id) {
+        User u = id == null ? null : users.get(id);
+        return u == null ? null : UserSummary.of(u);
+    }
+
+    private static List<String> memberIds(Conversation c) {
+        return c.getParticipants().stream().map(Conversation.Participant::userId).toList();
+    }
+
+    private static Conversation.Participant participant(Conversation c, String userId) {
+        return c.getParticipants().stream().filter(p -> p.userId().equals(userId)).findFirst().orElseThrow();
+    }
+
+    // Những người cần tải để dựng một Conversation cho viewer
+    private static Stream<String> shownUserIds(Conversation c, String viewerId) {
+        Stream<String> ids = !c.isGroup() ? Stream.of(peerId(c, viewerId))
+                : c.getName() == null ? memberIds(c).stream().limit(3) : Stream.empty();
+        String lastSender = c.getLastMessage() == null ? null : c.getLastMessage().senderId();
+        return Stream.concat(ids, Stream.of(viewerId, lastSender).filter(Objects::nonNull));
+    }
+
+    private ConversationDto toDto(Conversation c, User viewer) {
+        return toDto(c, viewer.getId(), usersById(shownUserIds(c, viewer.getId()).toList()));
+    }
+
+    private static ConversationDto toDto(Conversation c, String viewerId, Map<String, User> users) {
+        Conversation.Participant mine = participant(c, viewerId);
         Conversation.LastMessage last = c.getLastMessage();
-        ConversationDto.MessagePreview preview = last == null ? null : new ConversationDto.MessagePreview(
-                last.messageId(), last.seq(),
-                last.senderId().equals(me.getId()) ? UserSummary.of(me) : peerSummary,
-                "text", false, last.createdAt(), last.text());
-        return new ConversationDto(c.getId(), "direct", null, null, peerSummary, null, 2, preview, c.getLastSeq(),
-                new ConversationDto.Me(null, mine.lastReadSeq(), Math.max(0, c.getLastSeq() - mine.lastReadSeq()), null),
+        // Tin trước khi vào nhóm không được lộ, kể cả qua bản xem trước
+        ConversationDto.MessagePreview preview = last == null || last.seq() <= mine.visibleAfter() ? null
+                : new ConversationDto.MessagePreview(last.messageId(), last.seq(), summary(users, last.senderId()),
+                last.type() == null ? "text" : last.type(), Boolean.TRUE.equals(last.recalled()), last.createdAt(),
+                last.text());
+        String name = !c.isGroup() ? null : c.getName() != null ? c.getName()
+                : memberIds(c).stream().limit(3).map(id -> summary(users, id)).filter(Objects::nonNull)
+                .map(UserSummary::displayName).collect(Collectors.joining(", "));
+        String role = !c.isGroup() ? null : viewerId.equals(c.getOwnerId()) ? "owner" : "member";
+        return new ConversationDto(c.getId(), c.isGroup() ? "group" : "direct", name, null,
+                c.isGroup() ? null : summary(users, peerId(c, viewerId)), c.getOwnerId(), c.getParticipants().size(),
+                preview, c.getLastSeq(),
+                new ConversationDto.Me(role, mine.lastReadSeq(), Math.max(0, c.getLastSeq() - mine.lastReadSeq()), null),
                 "active", c.getUpdatedAt());
+    }
+
+    // Những người cần tải để dựng một Message
+    private static Stream<String> userIdsOf(Message m) {
+        if (m.isSystem()) {
+            return Stream.concat(Stream.of(m.getSystem().actorId()), m.getSystem().targetIds().stream());
+        }
+        return Stream.of(m.getSenderId());
+    }
+
+    private static MessageDto toDto(Message m, Map<String, User> users) {
+        MessageDto.SystemEvent system = !m.isSystem() ? null : new MessageDto.SystemEvent(m.getSystem().event(),
+                summary(users, m.getSystem().actorId()),
+                m.getSystem().targetIds().stream().map(id -> summary(users, id)).filter(Objects::nonNull).toList(),
+                Map.of());
+        return new MessageDto(m.getId(), m.getConversationId(), m.getSeq(), m.isSystem() ? null : m.getClientMsgId(),
+                m.isSystem() ? null : summary(users, m.getSenderId()), m.isSystem() ? "system" : "text",
+                m.getContent(), List.of(), system, null, Map.of(), null, false, m.getCreatedAt());
     }
 
     private static String peerId(Conversation c, String meId) {
@@ -384,6 +627,18 @@ public class ChatService {
     // Mongo chỉ lưu tới mili giây: cắt sẵn để response và dữ liệu đọc lại giống nhau
     private static Instant now() {
         return Instant.now().truncatedTo(ChronoUnit.MILLIS);
+    }
+
+    private static ApiException notMember() {
+        return new ApiException(HttpStatus.FORBIDDEN, ErrorCode.NOT_MEMBER, "Not a member of this conversation");
+    }
+
+    private static ApiException unprocessable(String code, String message) {
+        return new ApiException(HttpStatus.UNPROCESSABLE_CONTENT, code, message);
+    }
+
+    private static ApiException groupFull() {
+        return unprocessable(ErrorCode.GROUP_FULL, "A group holds at most " + GROUP_MAX + " people");
     }
 
     private static ApiException notFound(String message) {
